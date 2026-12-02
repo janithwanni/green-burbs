@@ -1,0 +1,6 @@
+cache/
+.Rhistory
+.RData
+.Rproj.user/
+.Renviron
+data-raw/localities.geojson
