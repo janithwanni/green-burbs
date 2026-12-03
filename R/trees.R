@@ -1,10 +1,55 @@
 # Tree canopy cover from wedge-api /tiff/trees (Meta canopy height map, ~1 m pixels).
+# Thresholds are in R/config.R.
 
-CANOPY_M <- 3 # a pixel counts as tree canopy when the canopy height is at least this (m)
+wedge_url <- function() {
+  u <- Sys.getenv("WEDGE_API_URL", "")
+  if (nzchar(u) && u != "...") u else NA_character_
+}
 
-wedge_url <- function() Sys.getenv("WEDGE_API_URL", NA)
+# Cache file for the tile centred on lat/lon. Tiles are keyed by location, not by sample
+# number, so changing the sampling controls never reuses a tile for the wrong place.
+tile_path <- function(lat, lon, dir = "cache/trees") {
+  file.path(dir, sprintf("%.6f_%.6f.tif", lat, lon))
+}
 
-tree_tile_request <- function(lat, lon, radius = 150) {
+# Requested centre (lon/lat) of every cached tile. Centres are recorded in
+# <dir>/index.csv when a tile is downloaded; that matters because wedge-api clips tiles
+# that cross a Meta source-tile border, so a clipped tile's extent is not centred on the
+# home. Tiles missing from index.csv fall back to the centre of their extent.
+tile_index <- function(dir = "cache/trees") {
+  f <- list.files(dir, pattern = "\\.tif$", full.names = TRUE)
+  csv <- file.path(dir, "index.csv")
+  known <- if (file.exists(csv)) utils::read.csv(csv) else data.frame(path = character(), lon = numeric(), lat = numeric())
+  known <- known[known$path %in% f, ]
+  rest <- setdiff(f, known$path)
+  if (!length(rest)) return(known)
+  ctr <- t(vapply(rest, function(p) {
+    e <- as.vector(terra::ext(terra::rast(p)))
+    c((e[1] + e[2]) / 2, (e[3] + e[4]) / 2)
+  }, numeric(2)))
+  ll <- sf::st_coordinates(sf::st_transform(sf::st_as_sf(data.frame(x = ctr[, 1], y = ctr[, 2]),
+                                                         coords = c("x", "y"), crs = 3857), 4326))
+  rbind(known, data.frame(path = rest, lon = ll[, 1], lat = ll[, 2], row.names = NULL))
+}
+
+# Record the requested centre of downloaded tiles in <dir>/index.csv.
+add_to_tile_index <- function(paths, lon, lat, dir = "cache/trees") {
+  csv <- file.path(dir, "index.csv")
+  utils::write.table(data.frame(path = paths, lon = lon, lat = lat), csv, sep = ",",
+                     row.names = FALSE, col.names = !file.exists(csv), append = file.exists(csv))
+}
+
+# For each lon/lat, the cached tile centred within `tol_m` of it, or NA.
+find_tiles <- function(lon, lat, index, tol_m = 2) {
+  if (!nrow(index)) return(rep(NA_character_, length(lon)))
+  a <- sf::st_as_sf(data.frame(lon, lat), coords = c("lon", "lat"), crs = 4326) |> sf::st_transform(METRIC_CRS)
+  b <- sf::st_as_sf(index, coords = c("lon", "lat"), crs = 4326) |> sf::st_transform(METRIC_CRS)
+  nn <- sf::st_nearest_feature(a, b)
+  d <- as.numeric(sf::st_distance(a, b[nn, ], by_element = TRUE))
+  ifelse(d <= tol_m, index$path[nn], NA_character_)
+}
+
+tree_tile_request <- function(lat, lon, radius = TILE_RADIUS_M) {
   httr2::request(wedge_url()) |>
     httr2::req_url_path("/tiff/trees") |>
     httr2::req_body_json(list(lat = lat, lon = lon, radius = radius)) |>
@@ -16,7 +61,7 @@ tree_tile_request <- function(lat, lon, radius = 150) {
 # Download canopy-height GeoTIFFs centred on each lat/lon, a few at a time.
 # Files that already exist are skipped, so an interrupted run can be resumed.
 # Returns the paths that failed.
-fetch_tree_tiles <- function(lat, lon, paths, radius = 150, max_active = 4, chunk = 200) {
+fetch_tree_tiles <- function(lat, lon, paths, radius = TILE_RADIUS_M, max_active = 4, chunk = 200) {
   todo <- which(!file.exists(paths))
   message(length(todo), " of ", length(paths), " tiles to download")
   failed <- character()
@@ -29,6 +74,7 @@ fetch_tree_tiles <- function(lat, lon, paths, radius = 150, max_active = 4, chun
     ok <- vapply(resps, function(r) inherits(r, "httr2_response") &&
                    httr2::resp_content_type(r) == "image/tiff", logical(1))
     file.rename(tmp[ok], paths[ch][ok])
+    if (any(ok)) add_to_tile_index(paths[ch][ok], lon[ch][ok], lat[ch][ok], dirname(paths[ch][ok][1]))
     unlink(tmp[!ok])
     failed <- c(failed, paths[ch][!ok])
     message(sum(file.exists(paths)), "/", length(paths), " tiles (", length(failed), " failed)")
@@ -60,11 +106,8 @@ canopy_cover_for_suburb <- function(tile_paths, suburb_geom) {
 
 # ---- 3-30-300 rule (Konijnendijk 2023) -------------------------------------------
 # "3": trees in view from home, measured as in the Dutch method the paper cites:
-#      trees within a 30 m buffer of the home with a crown of at least 25 m2.
-# "30": tree canopy share of the neighbourhood around the home.
-VIEW_M <- 30          # buffer around the home for the "3 trees" rule
-MIN_CROWN_M2 <- 25    # a tree counts when its crown is at least this large
-NEIGHBOURHOOD_M <- 150 # radius used for the home's neighbourhood canopy (half the 300 m tile)
+#      trees within VIEW_M (30 m) of the home with a crown of at least MIN_CROWN_M2 (25 m2).
+# "30": tree canopy share within NEIGHBOURHOOD_M (150 m) of the home.
 
 # Ground size of a pixel in metres. Tiles come in Web Mercator (EPSG:3857), whose
 # metres are stretched by 1 / cos(latitude).

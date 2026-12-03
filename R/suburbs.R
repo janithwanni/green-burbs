@@ -1,9 +1,6 @@
 # Suburb boundaries: Vicmap locality polygons (Victorian Government, CC BY 4.0),
 # as downloaded by election-map/scripts/fetch-geo.mjs.
 
-CBD_LONLAT <- c(144.9631, -37.8136)
-METRIC_CRS <- 7855 # GDA2020 / MGA zone 55, metres
-
 # Port of titleCase() in election-map/scripts/build-geo.mjs
 title_case <- function(s) {
   s <- tolower(s)
@@ -11,7 +8,7 @@ title_case <- function(s) {
   gsub("\\bMc([a-z])", "Mc\\U\\1", s, perl = TRUE)
 }
 
-read_suburbs <- function(path, max_km = 25) {
+read_suburbs <- function(path, max_km = MAX_CBD_KM) {
   loc <- sf::st_read(path, quiet = TRUE) |> sf::st_make_valid()
   nm <- ifelse(is.na(loc$gazetted_locality_name) | loc$gazetted_locality_name == "",
                loc$locality_name, loc$gazetted_locality_name)
@@ -29,8 +26,11 @@ read_suburbs <- function(path, max_km = 25) {
   sub[order(sub$suburb_name), ]
 }
 
-# Evenly spread sample points inside each suburb: about 3 per km², from 5 to 25.
-sample_suburb_points <- function(sub, per_km2 = 3, min_n = 5, max_n = 25, seed = 42) {
+# Evenly spread sample points ("homes") inside each suburb: per_km2 x area, clamped to
+# [min_n, max_n]. These are the sampling controls in R/config.R. Points come from a regular
+# grid with a random offset (seeded), so the same settings always give the same points.
+sample_suburb_points <- function(sub, per_km2 = HOMES_PER_KM2, min_n = MIN_HOMES,
+                                 max_n = MAX_HOMES, seed = SAMPLE_SEED) {
   set.seed(seed)
   out <- lapply(seq_len(nrow(sub)), function(i) {
     target <- min(max(round(sub$area_km2[i] * per_km2), min_n), max_n)
@@ -43,7 +43,8 @@ sample_suburb_points <- function(sub, per_km2 = 3, min_n = 5, max_n = 25, seed =
     }
     if (length(pts) < min_n) pts <- c(pts, sf::st_sample(g, size = min_n - length(pts)))
     if (length(pts) > max_n) pts <- pts[seq_len(max_n)]
-    sf::st_sf(suburb_id = sub$suburb_id[i], pt = seq_along(pts), geometry = pts)
+    sf::st_sf(suburb_id = sub$suburb_id[i], pt = seq_along(pts),
+              home_id = paste0(sub$suburb_id[i], "-", seq_along(pts)), geometry = pts)
   })
   do.call(rbind, out)
 }
