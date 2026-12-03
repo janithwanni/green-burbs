@@ -59,10 +59,11 @@ canopy_tile_request <- function(tx, ty, z = CANOPY_TILE_ZOOM) {
     httr2::req_timeout(600)
 }
 
-# Download the tiles that aren't cached yet. Each is cropped to its exact tile extent (a
+# Download the tiles that aren't cached yet, one request at a time: wedge-api answers one
+# request in about 2 s, but slows to 80-90 s (with HTTP 500s) under 4 parallel requests. Each is cropped to its exact tile extent (a
 # safeguard; requests are sized to return exactly the tile), checked to be square (2048 px at zoom 14, 1024 at zoom 15)
 # pixels, and saved to CANOPY_DIR. Returns the paths that failed.
-fetch_canopy_tiles <- function(tiles, z = CANOPY_TILE_ZOOM, dir = CANOPY_DIR, max_active = 4, chunk = 40) {
+fetch_canopy_tiles <- function(tiles, z = CANOPY_TILE_ZOOM, dir = CANOPY_DIR, max_active = 1, chunk = 40) {
   dir.create(dir, recursive = TRUE, showWarnings = FALSE)
   paths <- canopy_tile_path(tiles$tx, tiles$ty, z, dir)
   todo <- which(!file.exists(paths))
@@ -410,4 +411,60 @@ home_tree_detail <- function(r, lon, lat, trees = NULL, n_rule = NULL) {
        view = to_ll(sf::st_sf(geometry = view)), nbhd = to_ll(sf::st_sf(geometry = nbhd)),
        canopy_pct = canopy_pct, n_counted = sum(near$counts),
        n_small = sum(!near$counts & !near$extra), n_extra = sum(near$extra))
+}
+
+# ---- One suburb, for the app ----------------------------------------------------------------
+# Canopy heights under a polygon (sf, EPSG:3857): cropped from the local mosaic when the
+# pipeline has been run, otherwise the mosaic tiles covering it fetched from wedge-api (kept
+# in a temporary folder for the app's lifetime). NULL when neither is available.
+canopy_over <- function(poly, mosaic_file, dir = file.path(tempdir(), "canopy_tiles")) {
+  if (file.exists(mosaic_file)) {
+    return(list(r = terra::crop(terra::rast(mosaic_file), terra::vect(poly), snap = "out"), source = "mosaic"))
+  }
+  if (is.na(wedge_url())) return(NULL)
+  lat <- y_to_lat(mean(sf::st_bbox(poly)[c("ymin", "ymax")]))
+  z <- canopy_zoom_for(lat)
+  tiles <- tiles_covering(poly, z)
+  failed <- fetch_canopy_tiles(tiles, z = z, dir = dir)
+  if (length(failed)) return(NULL)
+  r <- terra::crop(terra::vrt(canopy_tile_path(tiles$tx, tiles$ty, z = z, dir = dir)), terra::vect(poly), snap = "out")
+  list(r = r, source = "wedge-api")
+}
+
+# The trees of one suburb as map layers (EPSG:4326):
+#   canopy: every canopy pixel at least CANOPY_M tall inside the suburb, as polygons (the
+#           canopy-height raster from wedge-api, outlined; simplified by about a pixel)
+#   trees:  every treetop with a crown of at least MIN_CROWN_M2 inside the suburb
+# Treetops come from the pipeline's per-tile cache (cache/treetops/) when it is there, so
+# they are exactly the trees the rule counted; otherwise they are found in the suburb's
+# raster (which can differ slightly at the suburb's edge).
+#   poly: the suburb (sf, EPSG:3857); r: canopy heights over it (from canopy_over()).
+suburb_tree_layers <- function(poly, r, tree_dir = "cache/treetops") {
+  lat <- y_to_lat(mean(sf::st_bbox(poly)[c("ymin", "ymax")]))
+  k <- merc_k(lat)
+  m <- terra::mask(r, terra::vect(poly))
+  can <- terra::classify(m >= CANOPY_M, cbind(0, NA))
+  cp <- terra::as.polygons(can, dissolve = TRUE)
+  canopy <- NULL
+  if (nrow(cp)) {
+    cp <- suppressWarnings(sf::st_cast(sf::st_as_sf(cp)[, 0], "POLYGON"))
+    cp <- sf::st_simplify(cp, dTolerance = terra::res(r)[1], preserveTopology = TRUE)
+    cp <- cp[as.numeric(sf::st_area(cp)) * k^2 >= 4, ]  # drop specks under 4 m2 of ground
+    canopy <- sf::st_transform(cp, 4326)
+  }
+
+  z <- canopy_zoom_for(lat)
+  tiles <- tiles_covering(poly, z)
+  f <- file.path(tree_dir, sprintf("%d_%d_%d.rds", z, tiles$tx, tiles$ty))
+  tops <- if (all(file.exists(f))) do.call(rbind, lapply(f, readRDS)) else find_trees(r, lat)$trees
+  tops <- tops[tops$crown_m2 >= MIN_CROWN_M2, c("x", "y", "height", "crown_m2")]
+  trees <- NULL
+  if (nrow(tops)) {
+    trees <- sf::st_as_sf(tops, coords = c("x", "y"), crs = 3857)
+    trees <- trees[lengths(sf::st_intersects(trees, poly)) > 0, ]
+    trees$tip <- sprintf("Tree · %.0f m tall · crown %.0f m²", trees$height, trees$crown_m2)
+    trees <- sf::st_transform(trees[, "tip"], 4326)
+  }
+  list(canopy = canopy, trees = trees, n_trees = if (is.null(trees)) 0L else nrow(trees),
+       canopy_pct = 100 * mean(terra::values(m, mat = FALSE) >= CANOPY_M, na.rm = TRUE))
 }

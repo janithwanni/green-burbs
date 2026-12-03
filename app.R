@@ -14,6 +14,7 @@ sf_use_s2(FALSE)
 source("R/route_app.R")
 source("R/config.R")
 source("R/trees.R")
+terra::terraOptions(progress = 0)
 
 APP_SEARCH_M <- 3000      # a clicked home is routed over the network within this distance
 APP_CHOICES <- 8          # green spaces listed per home
@@ -31,6 +32,8 @@ RED <- c("#90121b", "#da3a3d", "#f6978f")          # far below .. just below the
 BLUE <- c("#84b9f3", "#257de0", "#0f4a96")         # just above .. far above the line
 SEQ_BLUE <- c("#b6d5f8", "#6aabf1", "#257de0", "#1757ac", "#0e3d7e")
 NA_FILL <- "#e5e5e5"
+CANOPY_FILL <- "#4d9a3a"  # tree canopy (at least 3 m tall) drawn over a selected suburb
+CANOPY_EDGE <- "#2f6b22"
 PARK_BIG <- "#2e9a47"   # green space >= 1 ha (counts for the 300 m rule)
 PARK_SMALL <- "#9fd8a8" # smaller parks
 ACCENT <- "#2e7d32"
@@ -60,11 +63,58 @@ fill_color <- function(k) {
   step_expr(column = k, base = m$cols[1], values = m$breaks, stops = m$cols[-1], na_color = NA_FILL)
 }
 
-# Home dots: how many rules each home meets (3-30-300), or whether it meets the rule shown
-home_color <- function(k) {
+# ---- Map icons ----------------------------------------------------------------------
+# Homes are drawn as houses and trees as trees, so the two never look alike. Each colour of
+# house is its own icon (the map picks one per home with a match expression). Icons are
+# drawn here at 2x and shown at half size, so they stay sharp.
+TREE_COLS <- c(yes = "#15803d", no = "#94a3b8")   # tree that counts (crown 25 m2+) / doesn't
+HOUSE_COLS <- c(`0` = RULE_COLS[1], `1` = RULE_COLS[2], `2` = RULE_COLS[3], `3` = RULE_COLS[4],
+                yes = MEETS, no = FAILS, na = "#9e9e9e")
+ICON_DIR <- file.path(tempdir(), "gb_icons")
+dir.create(ICON_DIR, showWarnings = FALSE)
+draw_icon <- function(file, shape, fill, px = 40) {
+  grDevices::png(file, width = px, height = px, bg = "transparent")
+  grid::grid.newpage()
+  edge <- grid::gpar(fill = fill, col = "white", lwd = 2.5, linejoin = "round")
+  if (shape == "house") {
+    grid::grid.polygon(x = c(.14, .14, .5, .86, .86), y = c(.1, .55, .9, .55, .1), gp = edge)
+    grid::grid.rect(x = .5, y = .22, width = .16, height = .24, gp = grid::gpar(fill = "white", col = NA))
+  } else {
+    grid::grid.rect(x = .5, y = .2, width = .14, height = .32, gp = grid::gpar(fill = "#6b4423", col = "white", lwd = 1.5))
+    grid::grid.circle(x = .5, y = .6, r = .36, gp = edge)
+  }
+  grDevices::dev.off()
+  file
+}
+ICONS <- c(
+  stats::setNames(vapply(names(HOUSE_COLS), function(k) draw_icon(file.path(ICON_DIR, paste0("house-", k, ".png")), "house", HOUSE_COLS[[k]]), ""),
+                  paste0("house-", names(HOUSE_COLS))),
+  stats::setNames(vapply(names(TREE_COLS), function(k) draw_icon(file.path(ICON_DIR, paste0("tree-", k, ".png")), "tree", TREE_COLS[[k]]), ""),
+                  paste0("tree-", names(TREE_COLS)))
+)
+icon_img <- function(id, h = 14) tags$img(src = base64enc::dataURI(file = ICONS[[id]], mime = "image/png"),
+                                          height = h, style = "vertical-align:-2px")
+
+# House icon per home: how many rules it meets (3-30-300), or whether it meets the rule shown
+home_icon <- function(k) {
   r <- METRICS[[k]]$home_rule
-  if (r == "rules_met") return(match_expr("rules_met", values = 0:3, stops = RULE_COLS))
-  match_expr(r, values = c("yes", "no"), stops = c(MEETS, FAILS), default = "#9e9e9e")
+  if (r == "rules_met") return(match_expr("rules_met", values = 0:3, stops = paste0("house-", 0:3)))
+  match_expr(r, values = c("yes", "no"), stops = c("house-yes", "house-no"), default = "house-na")
+}
+ICON_SIZE <- interpolate(property = "zoom", values = c(12, 15, 18), stops = c(0.25, 0.45, 0.8))
+
+# Suburb trees (canopy polygons and treetops), built on first view and kept for every session
+.suburb_trees <- new.env()
+suburb_trees <- function(g, id) {
+  key <- paste(g$id, id)
+  if (!is.null(.suburb_trees[[key]])) return(.suburb_trees[[key]])
+  poly <- sf::st_transform(g$suburbs[g$suburbs$suburb_id == id, ], 3857)
+  r <- tryCatch(canopy_over(poly, g$mosaic), error = function(e) { message("canopy_over: ", conditionMessage(e)); NULL })
+  if (is.null(r)) return(NULL)
+  out <- tryCatch(suburb_tree_layers(poly, r$r, file.path("cache", "treetops")),
+                  error = function(e) { message("suburb_tree_layers: ", conditionMessage(e)); NULL })
+  if (!is.null(out)) { out$source <- r$source; assign(key, out, envir = .suburb_trees) }
+  out
 }
 
 # ---- Region data --------------------------------------------------------------------
@@ -337,7 +387,9 @@ server <- function(input, output, session) {
   output$map <- renderMaplibre({
     g <- rg()
     k <- isolate(input$metric) %||% "pct_all"
-    maplibre(style = carto_style("positron"), bounds = g$bounds) |>
+    m <- maplibre(style = carto_style("positron"), bounds = g$bounds)
+    for (id in names(ICONS)) m <- add_image(m, id, ICONS[[id]], pixel_ratio = 2)
+    m |>
       add_navigation_control(position = "bottom-right", show_compass = FALSE) |>
       add_fill_layer(
         id = "suburbs", source = g$suburbs,
@@ -363,7 +415,7 @@ server <- function(input, output, session) {
     p <- maplibre_proxy("map") |>
       set_paint_property("suburbs", "fill-color", fill_color(input$metric)) |>
       set_tooltip("suburbs", paste0("tip_", input$metric))
-    if (!is.null(selected())) p <- tryCatch(set_paint_property(p, "homes", "circle-color", home_color(input$metric)),
+    if (!is.null(selected())) p <- tryCatch(set_layout_property(p, "homes", "icon-image", home_icon(input$metric)),
                                             error = function(e) p)
   }, ignoreInit = TRUE)
 
@@ -383,13 +435,16 @@ server <- function(input, output, session) {
            fmt_pct(m$breaks[i]))))
     home_key <- if (m$home_rule == "rules_met") {
       div(class = "key dots", "Homes:",
-          lapply(3:0, \(i) span(span(class = "dot", style = sprintf("background:%s", RULE_COLS[i + 1])),
-                                sprintf(" %d rule%s", i, if (i == 1) "" else "s"))))
+          lapply(3:0, \(i) span(icon_img(paste0("house-", i)), sprintf("%d rule%s", i, if (i == 1) "" else "s"))))
     } else {
       div(class = "key dots", "Homes:",
-          span(span(class = "dot", style = sprintf("background:%s", MEETS)), " meet this rule"),
-          span(span(class = "dot", style = sprintf("background:%s", FAILS)), " don't"))
+          span(icon_img("house-yes"), "meet this rule"), span(icon_img("house-no"), "don't"))
     }
+    suburb_key <- tagList(
+      div(class = "key", span(class = "sw", style = sprintf("background:%s;opacity:.7;border:1px solid %s", CANOPY_FILL, CANOPY_EDGE)),
+          sprintf("Tree canopy, at least %g m tall", CANOPY_M)),
+      div(class = "key", icon_img("tree-yes"), sprintf("Tree with a crown of %g m²+ (zoom in)", MIN_CROWN_M2))
+    )
     tree_key <- tagList(
       div(class = "key", span(class = "sw", style = "background:#86efac;border:1px solid #16a34a"),
           sprintf("Canopy at least %g m tall", CANOPY_M)),
@@ -401,6 +456,7 @@ server <- function(input, output, session) {
           sprintf("%g m tree search", VIEW_M)),
       div(class = "key", span(class = "ring", style = "border-color:#b45309"),
           sprintf("%g m canopy circle (30%% rule)", NEIGHBOURHOOD_M)),
+      div(class = "key", icon_img("tree-yes"), icon_img("tree-no"), "Tree top: counted / not counted"),
       div(class = "key", span(class = "num", "1"), "First 3 counted trees numbered")
     )
     walk_key <- tagList(
@@ -422,8 +478,8 @@ server <- function(input, output, session) {
       div(class = "key", span(class = "sw", style = sprintf("background:%s", PARK_SMALL)), "Smaller park"),
       if (!is.null(selected())) {
         if (!is.null(home_sel()) && identical(home_view(), "trees")) tagList(tree_key, home_key)
-        else if (!is.null(home_sel())) tagList(walk_key, home_key)
-        else home_key
+        else if (!is.null(home_sel())) tagList(walk_key, home_key, suburb_key)
+        else tagList(home_key, suburb_key)
       } else {
         div(class = "muted", "Click a suburb, then a home, to see its own 3 trees, 30% canopy circle and 300 m walk.")
       }
@@ -489,7 +545,7 @@ server <- function(input, output, session) {
   observeEvent(input$show_trees, home_view("trees"))
   observeEvent(input$show_walk, home_view("walk"))
 
-  SUBURB_LAYERS <- c("route-parks", "entrances", "homes")
+  SUBURB_LAYERS <- c("route-parks", "entrances", "homes", "suburb-canopy", "suburb-trees")
   HOME_LAYERS <- c("home-parks", "home-ent", "home-alt", "home-conn", "home-best", "home-pin",
                    "home-nbhd", "home-view", "home-canopy", "home-crown", "home-tree", "home-tree-label")
 
@@ -502,6 +558,7 @@ server <- function(input, output, session) {
       p |>
         set_filter("selected-line", list("==", list("get", "suburb_id"), "")) |>
         set_paint_property("suburbs", "fill-opacity", 0.8) |>
+        set_paint_property("parks", "fill-opacity", 0.85) |>
         fit_bounds(g$bounds, animate = TRUE)
       return()
     }
@@ -511,22 +568,33 @@ server <- function(input, output, session) {
     near <- unique(g$homes$park_id[g$homes_by_suburb[[id]]])
     pk <- g$parks[g$parks$park_id %in% near, ]
     ent <- g$entrances[g$entrances$park_id %in% near, ]
-    p |>
+    st <- withProgress(message = sprintf("Drawing the trees of %s...", sub$suburb_name), value = 0.3,
+                       suburb_trees(g, id))
+    p <- p |>
       set_filter("selected-line", list("==", list("get", "suburb_id"), id)) |>
       set_paint_property("suburbs", "fill-opacity",
-                         list("case", list("==", list("get", "suburb_id"), id), 0.45, 0.2)) |>
+                         list("case", list("==", list("get", "suburb_id"), id), 0.3, 0.2)) |>
+      # parks recede so the tree canopy inside them shows
+      set_paint_property("parks", "fill-opacity", 0.35)
+    # all the suburb's canopy (at least 3 m tall) and its trees, under the homes
+    if (!is.null(st$canopy))
+      p <- add_fill_layer(p, id = "suburb-canopy", source = st$canopy, fill_color = CANOPY_FILL,
+                          fill_opacity = 0.55, fill_outline_color = CANOPY_EDGE)
+    p <- p |>
       add_line_layer(id = "route-parks", source = pk, line_color = "#14532d", line_width = 2.2) |>
       add_circle_layer(id = "entrances", source = ent, circle_radius = 3,
                        circle_color = match_expr("type", values = names(ENTRANCE_COLS),
                                                  stops = unname(ENTRANCE_COLS)),
                        circle_stroke_color = "#ffffff", circle_stroke_width = 1, tooltip = "tip",
-                       min_zoom = 14) |>
-      add_circle_layer(id = "homes", source = h,
-                       circle_radius = interpolate(property = "zoom", values = c(11, 14, 17), stops = c(1.5, 3.5, 8)),
-                       circle_color = home_color(isolate(input$metric) %||% "pct_all"),
-                       circle_stroke_color = "#ffffff",
-                       circle_stroke_width = interpolate(property = "zoom", values = c(11, 15), stops = c(0, 1.5)),
-                       tooltip = "tip", hover_options = list(circle_radius = 9)) |>
+                       min_zoom = 14)
+    if (!is.null(st$trees))
+      p <- add_symbol_layer(p, id = "suburb-trees", source = st$trees, icon_image = "tree-yes",
+                            icon_size = ICON_SIZE, icon_allow_overlap = TRUE, icon_ignore_placement = TRUE,
+                            tooltip = "tip", min_zoom = 14)
+    p |>
+      add_symbol_layer(id = "homes", source = h, icon_image = home_icon(isolate(input$metric) %||% "pct_all"),
+                       icon_size = ICON_SIZE, icon_allow_overlap = TRUE, icon_ignore_placement = TRUE,
+                       tooltip = "tip") |>
       fit_bounds(unname(st_bbox(sub)), animate = TRUE)
   })
 
@@ -535,7 +603,7 @@ server <- function(input, output, session) {
   observeEvent(list(home_sel(), home_view()), ignoreNULL = FALSE, {
     p <- maplibre_proxy("map")
     for (id in HOME_LAYERS) p <- clear_layer(p, id)
-    p <- tryCatch(set_paint_property(p, "homes", "circle-opacity",
+    p <- tryCatch(set_paint_property(p, "homes", "icon-opacity",
                                      if (is.null(home_sel())) 1 else if (identical(home_view(), "trees")) 0.15 else 0.35),
                   error = function(e) p)
     info <- home_info()
@@ -569,15 +637,14 @@ server <- function(input, output, session) {
                                                     stops = c("#15803d", "#94a3b8")),
                             fill_opacity = 0.8, fill_outline_color = "#ffffff")
       if (!is.null(d$trees)) {
-        p <- add_circle_layer(p, id = "home-tree", source = d$trees, circle_radius = 4,
-                              circle_color = match_expr("counted", values = c("yes", "no"),
-                                                        stops = c("#15803d", "#94a3b8")),
-                              circle_stroke_color = "#ffffff", circle_stroke_width = 1, tooltip = "tip")
+        p <- add_symbol_layer(p, id = "home-tree", source = d$trees,
+                              icon_image = match_expr("counted", values = c("yes", "no"), stops = c("tree-yes", "tree-no")),
+                              icon_size = 0.6, icon_allow_overlap = TRUE, icon_ignore_placement = TRUE, tooltip = "tip")
         lab <- d$trees[d$trees$label != "", ]
         if (nrow(lab))
           p <- add_symbol_layer(p, id = "home-tree-label", source = lab, text_field = "label",
                                 text_size = 13, text_color = "#ffffff", text_halo_color = "#14532d",
-                                text_halo_width = 2, text_allow_overlap = TRUE)
+                                text_halo_width = 2, text_allow_overlap = TRUE, text_offset = c(0, -1.3))
       }
       p <- add_circle_layer(p, id = "home-pin", source = pin, circle_radius = 9, circle_color = "#111111",
                             circle_stroke_color = "#ffffff", circle_stroke_width = 3)
@@ -625,6 +692,15 @@ server <- function(input, output, session) {
   })
 }
 
+# A city built before all its canopy tiles were downloaded (GB_ALLOW_MISSING_TREES=1)
+tiles_note <- function(g) {
+  ct <- g$settings$canopy_tiles
+  if (is.null(ct) || !isTRUE(ct[["missing"]] > 0)) return(NULL)
+  div(class = "warnbox", sprintf(
+    "Tree data for %s is incomplete: %s of %s canopy tiles were not yet downloaded when it was built. Homes and suburbs without them show no 3-tree or 30%% canopy value (grey, \"?\") and are left out of those percentages.",
+    g$name, format(ct[["missing"]], big.mark = ","), format(ct[["total"]], big.mark = ",")))
+}
+
 rank_item <- function(row, k) {
   tags$li(
     onclick = sprintf("Shiny.setInputValue('pick', '%s', {priority: 'event'})", row$suburb_id),
@@ -640,6 +716,7 @@ rankings_ui <- function(g, k) {
   top <- head(d, 10)
   bottom <- tail(d, 10)
   tagList(
+    tiles_note(g),
     div(class = "section-label", paste("Best ·", METRICS[[k]]$legend)),
     tags$ul(class = "rank-list", lapply(seq_len(nrow(top)), \(i) rank_item(top[i, ], k))),
     div(class = "section-label", "Worst"),
@@ -720,6 +797,7 @@ suburb_ui <- function(g, s, k) {
   }
   tagList(
     actionLink("back", "← All suburbs", class = "back"),
+    if (is.na(s$tree_cover_pct)) tiles_note(g),
     div(class = "suburb-name", s$suburb_name),
     div(class = "headline", tags$b(fmt_pct(s$pct_all)), "of homes meet all three rules",
         div(class = "muted", sprintf("#%d of %d for %s", s[[paste0("rank_", k)]], g$N,

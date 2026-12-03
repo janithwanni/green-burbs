@@ -31,7 +31,11 @@ The app shows:
 
 **Colours.** Suburbs are coloured in steps, not a smooth gradient, and each rule's map is split at its pass line: **red** suburbs miss the rule, **blue** ones meet it, and darker is further from the line. The line is 30% for canopy, and 50% of homes for 3 trees and 300 m, because a suburb gets its tick when the typical home meets the rule. The 3-30-300 map has no pass line (few suburbs come close), so it uses one blue scale. The legend labels every step and marks the line.
 
-All green spaces are always drawn on the map; darker green means 1 ha or more. Selecting a suburb shows every home: on the 3-30-300 map, coloured by how many rules it meets (red 0 to blue 3); on a single rule's map, blue if the home meets that rule and red if not. Hover a home for details.
+All green spaces are always drawn on the map; darker green means 1 ha or more. Selecting a suburb shows:
+
+- **Every home as a house icon.** On the 3-30-300 map, its colour is how many rules the home meets (red 0 to blue 3); on a single rule's map, blue if it meets that rule and red if not. Hover a home for details.
+- **All of the suburb's trees.** The canopy at least 3 m tall is drawn as green polygons, outlined from the canopy-height raster downloaded from wedge-api. Every tree with a crown of 25 m² or more gets a tree icon from zoom 14 (street level).
+- **When it's ready.** A suburb's trees take 2 to 12 s to build the first time it is opened, and are then kept for every session. Parks fade while a suburb is selected, so the canopy inside them shows.
 
 **Showing the choices.** Click a home to see how its walk was chosen: every green space within reach with its entrances (coloured by type), the walks to its 3 closest parks, and a table ranking the candidates by walk and straight-line distance. A **Show trees & canopy** link switches the same panel and map to the actual canopy polygons: light green is every canopy pixel at least 3 m tall, dark green is a counted crown (25 m² or more), grey is a smaller crown that did not count, and the first 3 counted trees are numbered. The blue circle is the 30 m tree-search area; the amber circle is the 150 m area behind the 30% canopy value. The tree table lists distance, height and crown area for each top within 30 m, and the panel explains how the count and the canopy share are measured. The front panel's **How it was measured** section lists the settings the data was built with, how many addresses each home filter kept, and the routing checks.
 
@@ -64,7 +68,7 @@ The table gives Melbourne's numbers; Brisbane's are in [docs/METHODS.md §6](doc
 | `data-raw/04_park_walk.R` | `cache/<city>/walk_homes.rds`, `data/<city>/entrances.rds`, `data/<city>/walk_network.rds` | Finds every home's walk to the nearest 1 ha+ green space entrance in one search (30 s). If ghroute is installed, it routes 2,000 random homes with GraphHopper as a check (its graph is built in `cache/<city>/gh/` the first time). It saves the network for the app. |
 | `data-raw/05_combine.R` | `data/<city>/green_suburbs.rds`, `homes.rds`, `parks_ll.rds`, `entrances_ll.rds`, `settings.rds` | Scores each home and suburb against the three rules and records the settings used. |
 
-Step 3 needs the canopy API for tiles that aren't cached yet: set `WEDGE_API_URL` (see `.Renviron.example`). Without it, step 3 stops and reports how many tiles are missing.
+Step 3 needs the canopy API for tiles that aren't cached yet: set `WEDGE_API_URL` (see `.Renviron.example`). Without it, step 3 stops and reports how many tiles are missing. Tiles are fetched one request at a time, because wedge-api slows sharply under parallel requests. To see a city before its canopy download finishes, run step 3 with `GB_ALLOW_MISSING_TREES=1`. It uses only the tiles already downloaded, leaves homes and suburbs without full tree data blank (grey in the app, with a notice), and is rerun without the flag once the download is complete.
 
 ## Caveats
 

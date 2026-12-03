@@ -56,6 +56,15 @@ by_suburb <- do.call(rbind, lapply(split(homes, homes$suburb_id), function(h) {
     nearest_park_walk_m = suppressWarnings(min(h$walk_m, na.rm = TRUE))
   )
 }))
+# A suburb whose tree measures are missing for more than 5% of its homes (canopy tiles not
+# downloaded yet; see GB_ALLOW_MISSING_TREES in 03_tree_cover.R) gets no tree percentages,
+# so a partly covered suburb never shows a figure from a corner of it.
+share <- function(x) tapply(homes$n_homes * !is.na(x), homes$suburb_id, sum) / tapply(homes$n_homes, homes$suburb_id, sum)
+low3 <- by_suburb$suburb_id %in% names(which(share(homes$trees_30m) < 0.95))
+low30 <- by_suburb$suburb_id %in% names(which(share(homes$canopy_nbhd) < 0.95))
+by_suburb$pct_3[low3] <- NA; by_suburb$median_trees[low3] <- NA
+by_suburb$pct_30[low30] <- NA
+by_suburb$pct_all[low3 | low30] <- NA
 
 green <- suburbs |>
   left_join(tree_cover[, c("suburb_id", "tree_cover_pct")], by = "suburb_id") |>
@@ -94,6 +103,7 @@ settings <- list(
   routing = attr(walk, "settings"),
   trees = attr(point_trees, "settings"),
   n_trees = attr(point_trees, "n_trees"),
+  canopy_tiles = attr(point_trees, "canopy_tiles"),
   checks = attr(walk, "checks"),
   n_homes = sum(homes$n_homes),
   n_points = nrow(homes),
