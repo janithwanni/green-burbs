@@ -1,176 +1,413 @@
-# Tree canopy cover from wedge-api /tiff/trees (Meta canopy height map, ~1 m pixels).
-# Thresholds are in R/config.R.
+# Tree canopy from wedge-api /tiff/trees (Meta canopy height map v2, about 1 m pixels).
+# Thresholds are in R/config.R; docs/METHODS.md (section 5) explains the method.
+#
+# The canopy is fetched once as a seamless mosaic of Web Mercator tiles at zoom
+# CANOPY_TILE_ZOOM, instead of one small square per home. The mosaic tiles nest inside
+# Meta's own source tiles, so no request crosses a source-tile border (wedge-api fills
+# only the first source tile of a request that does).
 
 wedge_url <- function() {
   u <- Sys.getenv("WEDGE_API_URL", "")
   if (nzchar(u) && u != "...") u else NA_character_
 }
 
-# Cache file for the tile centred on lat/lon. Tiles are keyed by location, not by sample
-# number, so changing the sampling controls never reuses a tile for the wrong place.
-tile_path <- function(lat, lon, dir = "cache/trees") {
-  file.path(dir, sprintf("%.6f_%.6f.tif", lat, lon))
+# ---- Tile grid ------------------------------------------------------------------------
+WEB_MERC_HALF <- 20037508.342789244     # half the Web Mercator world width, m
+tile_size_3857 <- function(z = CANOPY_TILE_ZOOM) 2 * WEB_MERC_HALF / 2^z
+
+tile_extent <- function(tx, ty, z = CANOPY_TILE_ZOOM) {
+  s <- tile_size_3857(z)
+  data.frame(xmin = -WEB_MERC_HALF + tx * s, xmax = -WEB_MERC_HALF + (tx + 1) * s,
+             ymin = WEB_MERC_HALF - (ty + 1) * s, ymax = WEB_MERC_HALF - ty * s)
 }
 
-# Requested centre (lon/lat) of every cached tile. Centres are recorded in
-# <dir>/index.csv when a tile is downloaded; that matters because wedge-api clips tiles
-# that cross a Meta source-tile border, so a clipped tile's extent is not centred on the
-# home. Tiles missing from index.csv fall back to the centre of their extent.
-tile_index <- function(dir = "cache/trees") {
-  f <- list.files(dir, pattern = "\\.tif$", full.names = TRUE)
-  csv <- file.path(dir, "index.csv")
-  known <- if (file.exists(csv)) utils::read.csv(csv) else data.frame(path = character(), lon = numeric(), lat = numeric())
-  known <- known[known$path %in% f, ]
-  rest <- setdiff(f, known$path)
-  if (!length(rest)) return(known)
-  ctr <- t(vapply(rest, function(p) {
-    e <- as.vector(terra::ext(terra::rast(p)))
-    c((e[1] + e[2]) / 2, (e[3] + e[4]) / 2)
-  }, numeric(2)))
-  ll <- sf::st_coordinates(sf::st_transform(sf::st_as_sf(data.frame(x = ctr[, 1], y = ctr[, 2]),
-                                                         coords = c("x", "y"), crs = 3857), 4326))
-  rbind(known, data.frame(path = rest, lon = ll[, 1], lat = ll[, 2], row.names = NULL))
+# Tiles (tx, ty) that intersect `geom` (any sf / sfc).
+tiles_covering <- function(geom, z = CANOPY_TILE_ZOOM) {
+  u <- sf::st_union(sf::st_transform(geom, 3857))
+  s <- tile_size_3857(z)
+  b <- sf::st_bbox(u)
+  g <- expand.grid(tx = floor((b[["xmin"]] + WEB_MERC_HALF) / s):floor((b[["xmax"]] + WEB_MERC_HALF) / s),
+                   ty = floor((WEB_MERC_HALF - b[["ymax"]]) / s):floor((WEB_MERC_HALF - b[["ymin"]]) / s))
+  e <- tile_extent(g$tx, g$ty, z)
+  polys <- lapply(seq_len(nrow(e)), function(i) sf::st_polygon(list(rbind(
+    c(e$xmin[i], e$ymin[i]), c(e$xmax[i], e$ymin[i]), c(e$xmax[i], e$ymax[i]),
+    c(e$xmin[i], e$ymax[i]), c(e$xmin[i], e$ymin[i])))))
+  hit <- lengths(sf::st_intersects(sf::st_sfc(polys, crs = 3857), u)) > 0
+  cbind(g[hit, ], e[hit, ])
 }
 
-# Record the requested centre of downloaded tiles in <dir>/index.csv.
-add_to_tile_index <- function(paths, lon, lat, dir = "cache/trees") {
-  csv <- file.path(dir, "index.csv")
-  utils::write.table(data.frame(path = paths, lon = lon, lat = lat), csv, sep = ",",
-                     row.names = FALSE, col.names = !file.exists(csv), append = file.exists(csv))
+canopy_tile_path <- function(tx, ty, z = CANOPY_TILE_ZOOM, dir = CANOPY_DIR) {
+  file.path(dir, sprintf("%d_%d_%d.tif", z, tx, ty))
 }
 
-# For each lon/lat, the cached tile centred within `tol_m` of it, or NA.
-find_tiles <- function(lon, lat, index, tol_m = 2) {
-  if (!nrow(index)) return(rep(NA_character_, length(lon)))
-  a <- sf::st_as_sf(data.frame(lon, lat), coords = c("lon", "lat"), crs = 4326) |> sf::st_transform(METRIC_CRS)
-  b <- sf::st_as_sf(index, coords = c("lon", "lat"), crs = 4326) |> sf::st_transform(METRIC_CRS)
-  nn <- sf::st_nearest_feature(a, b)
-  d <- as.numeric(sf::st_distance(a, b[nn, ], by_element = TRUE))
-  ifelse(d <= tol_m, index$path[nn], NA_character_)
-}
-
-tree_tile_request <- function(lat, lon, radius = TILE_RADIUS_M) {
+# One request per tile. wedge-api takes a centre and a half-width in ground metres, and
+# measures that half-width north and south along the meridian. So the request is centred
+# on the tile's middle latitude (not its Web Mercator centre), which makes the returned
+# square exactly the tile. Centred on the Web Mercator centre, the square reaches one pixel
+# row past the tile's south edge, and where that edge is a Meta source-tile border
+# wedge-api returns only that one row.
+canopy_tile_request <- function(tx, ty, z = CANOPY_TILE_ZOOM) {
+  e <- tile_extent(tx, ty, z)
+  lon <- (e$xmin + e$xmax) / 2 / 6378137 * 180 / pi
+  lat <- (y_to_lat(e$ymax) + y_to_lat(e$ymin)) / 2
+  radius <- (tile_size_3857(z) / 2 - 0.001) * cos(lat * pi / 180)
   httr2::request(wedge_url()) |>
     httr2::req_url_path("/tiff/trees") |>
-    httr2::req_body_json(list(lat = lat, lon = lon, radius = radius)) |>
+    httr2::req_body_json(list(lat = lat, lon = lon, radius = radius, provider = TREE_PROVIDER)) |>
     httr2::req_retry(max_tries = 4, backoff = function(i) 5 * i,
                      is_transient = function(resp) httr2::resp_status(resp) %in% c(429, 500, 502, 503, 504)) |>
     httr2::req_timeout(600)
 }
 
-# Download canopy-height GeoTIFFs centred on each lat/lon, a few at a time.
-# Files that already exist are skipped, so an interrupted run can be resumed.
-# Returns the paths that failed.
-fetch_tree_tiles <- function(lat, lon, paths, radius = TILE_RADIUS_M, max_active = 4, chunk = 200) {
+# Download the tiles that aren't cached yet. Each is cropped to its exact tile extent (a
+# safeguard; requests are sized to return exactly the tile), checked to be square (2048 px at zoom 14, 1024 at zoom 15)
+# pixels, and saved to CANOPY_DIR. Returns the paths that failed.
+fetch_canopy_tiles <- function(tiles, z = CANOPY_TILE_ZOOM, dir = CANOPY_DIR, max_active = 4, chunk = 40) {
+  dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+  paths <- canopy_tile_path(tiles$tx, tiles$ty, z, dir)
   todo <- which(!file.exists(paths))
-  message(length(todo), " of ", length(paths), " tiles to download")
+  message(length(todo), " of ", length(paths), " canopy tiles to download")
   failed <- character()
   for (ch in split(todo, ceiling(seq_along(todo) / chunk))) {
-    dir.create(unique(dirname(paths[ch])), recursive = TRUE, showWarnings = FALSE)
-    tmp <- paste0(paths[ch], ".part")
-    reqs <- Map(tree_tile_request, lat[ch], lon[ch], radius)
+    tmp <- paste0(paths[ch], ".part.tif")
+    reqs <- Map(canopy_tile_request, tiles$tx[ch], tiles$ty[ch], z)
     resps <- httr2::req_perform_parallel(reqs, paths = tmp, on_error = "continue",
                                          max_active = max_active, progress = FALSE)
-    ok <- vapply(resps, function(r) inherits(r, "httr2_response") &&
-                   httr2::resp_content_type(r) == "image/tiff", logical(1))
-    file.rename(tmp[ok], paths[ch][ok])
-    if (any(ok)) add_to_tile_index(paths[ch][ok], lon[ch][ok], lat[ch][ok], dirname(paths[ch][ok][1]))
-    unlink(tmp[!ok])
-    failed <- c(failed, paths[ch][!ok])
-    message(sum(file.exists(paths)), "/", length(paths), " tiles (", length(failed), " failed)")
+    for (k in seq_along(ch)) {
+      ok <- inherits(resps[[k]], "httr2_response") && httr2::resp_content_type(resps[[k]]) == "image/tiff"
+      if (ok) {
+        i <- ch[k]
+        r <- tryCatch(terra::crop(terra::rast(tmp[k]), terra::ext(unlist(tiles[i, c("xmin", "xmax", "ymin", "ymax")])),
+                                  snap = "near"), error = function(e) NULL)
+        px <- tile_size_3857(z) / 1.194328566955879 # 2048 pixels at zoom 14, 1024 at zoom 15
+        ok <- !is.null(r) && terra::nrow(r) == terra::ncol(r) && abs(terra::nrow(r) - px) < 0.5
+        if (ok) terra::writeRaster(r, paths[i], datatype = "INT1U", gdal = "COMPRESS=DEFLATE", overwrite = TRUE)
+      }
+      unlink(tmp[k])
+      if (!ok) failed <- c(failed, paths[ch[k]])
+    }
+    message(sprintf("  %d/%d tiles (%d failed)", sum(file.exists(paths)), length(paths), length(failed)))
   }
   failed
 }
 
-# Count canopy / valid pixels of the tiles inside the suburb polygon.
-canopy_cover_for_suburb <- function(tile_paths, suburb_geom) {
-  canopy <- 0; valid <- 0; total <- 0
-  for (p in tile_paths) {
-    if (!file.exists(p)) next
-    r <- terra::rast(p)
-    poly <- terra::vect(sf::st_transform(suburb_geom, terra::crs(r)))
-    v <- terra::values(terra::mask(r, poly), mat = FALSE)
-    inside <- terra::values(terra::rasterize(poly, r, field = 1, touches = FALSE), mat = FALSE)
-    v <- v[!is.na(inside)]
-    total <- total + length(v)
-    ok <- !is.na(v)
-    valid <- valid + sum(ok)
-    canopy <- canopy + sum(v[ok] >= CANOPY_M)
-  }
-  data.frame(
-    tree_cover_pct = if (valid > 0) 100 * canopy / valid else NA_real_,
-    valid_px = valid,
-    valid_px_share = if (total > 0) valid / total else NA_real_
-  )
+# All cached tiles as one virtual raster.
+canopy_mosaic <- function(dir = CANOPY_DIR, filename = mosaic_path()) {
+  f <- list.files(dir, pattern = "^[0-9]+_[0-9]+_[0-9]+\\.tif$", full.names = TRUE)
+  terra::vrt(f, filename = filename, overwrite = TRUE)
 }
 
-# ---- 3-30-300 rule (Konijnendijk 2023) -------------------------------------------
-# "3": trees in view from home, measured as in the Dutch method the paper cites:
-#      trees within VIEW_M (30 m) of the home with a crown of at least MIN_CROWN_M2 (25 m2).
-# "30": tree canopy share within NEIGHBOURHOOD_M (150 m) of the home.
+# Ground size of one Web Mercator metre at latitude `lat`.
+merc_k <- function(lat) cos(lat * pi / 180)
+y_to_lat <- function(y) (2 * atan(exp(y / 6378137)) - pi / 2) * 180 / pi
 
-# Ground size of a pixel in metres. Tiles come in Web Mercator (EPSG:3857), whose
-# metres are stretched by 1 / cos(latitude).
-ground_scale <- function(r, lat) {
-  if (grepl("3857|Pseudo-Mercator", terra::crs(r, describe = TRUE)$code %||% terra::crs(r))) cos(lat * pi / 180) else 1
+# ---- Trees: treetops and crowns ---------------------------------------------------------
+# Every tree in one mosaic tile. The tile is read with a halo of TREE_HALO_M from its
+# neighbours so smoothing and crowns are complete at its edges; treetops are kept only
+# inside the tile, so each tree is found exactly once.
+#
+# The method is the one the original build applied around each home:
+#   1. smooth the canopy height with a 3x3 mean
+#   2. a treetop is a smoothed pixel at least CANOPY_M tall that is the maximum of its 5x5
+#      neighbourhood; of equal tops closer than 3 m (flat crowns) the first is kept
+#   3. crowns: each canopy pixel (>= CANOPY_M) goes to the nearest treetop in the same
+#      canopy patch (4-connected)
+# Returns treetops as x, y (EPSG:3857), height (m) and crown area (m2 of ground).
+detect_trees_tile <- function(mosaic, tile, halo_m = TREE_HALO_M) {
+  lat <- y_to_lat((tile$ymin + tile$ymax) / 2)
+  h <- halo_m / merc_k(lat)
+  w <- terra::crop(mosaic, terra::ext(tile$xmin - h, tile$xmax + h, tile$ymin - h, tile$ymax + h), snap = "near")
+  ft <- find_trees(w, lat)
+  t <- ft$trees
+  core <- t$x >= tile$xmin & t$x < tile$xmax & t$y > tile$ymin & t$y <= tile$ymax
+  t[core, c("x", "y", "height", "crown_m2")]
 }
 
-# Individual trees around one home from a canopy height tile centred on it.
-# Returns the number of trees with a crown >= MIN_CROWN_M2 whose top lies within VIEW_M,
-# and the canopy share within NEIGHBOURHOOD_M.
-home_tree_metrics <- function(tile, lon, lat) {
-  r <- terra::rast(tile)
-  k <- ground_scale(r, lat)
-  home <- terra::project(terra::vect(cbind(lon, lat), crs = "EPSG:4326"), terra::crs(r))
-  hxy <- terra::crds(home)
+# Every tree in a window of the canopy-height raster (EPSG:3857), by the method above.
+# `lat` sets the ground size of a pixel. Returns list(trees = data.frame(x, y, height,
+# crown_m2, cell), crown = tree number of each pixel (NA off the canopy), res_m = ground
+# size of a pixel).
+find_trees <- function(w, lat) {
+  k <- merc_k(lat)
+  res <- terra::res(w)[1] * k
+  nr <- terra::nrow(w); nc <- terra::ncol(w)
+  v <- terra::values(w, mat = FALSE)
+  none <- list(trees = data.frame(x = numeric(), y = numeric(), height = numeric(), crown_m2 = numeric(),
+                                  cell = integer()),
+               crown = rep(NA_integer_, nr * nc), res_m = res)
+  if (!any(v >= CANOPY_M, na.rm = TRUE)) return(none)
 
-  # neighbourhood canopy share within NEIGHBOURHOOD_M
-  xy <- terra::xyFromCell(r, seq_len(terra::ncell(r)))
-  d_all <- sqrt((xy[, 1] - hxy[1])^2 + (xy[, 2] - hxy[2])^2) * k
-  v <- terra::values(r, mat = FALSE)
-  inn <- d_all <= NEIGHBOURHOOD_M & !is.na(v)
-  # tiles crossing a Meta source-tile border are only partly filled by wedge-api:
-  # need at least half of the neighbourhood circle
-  circle_px <- pi * NEIGHBOURHOOD_M^2 / (prod(terra::res(r)) * k^2)
-  canopy_nbhd <- if (sum(inn) >= 0.5 * circle_px) 100 * mean(v[inn] >= CANOPY_M) else NA_real_
-
-  # trees: work on a window big enough to hold whole crowns near the buffer edge
-  half <- (VIEW_M + 15) / k
-  e <- terra::ext(hxy[1] - half, hxy[1] + half, hxy[2] - half, hxy[2] + half)
-  re <- as.vector(terra::ext(r))
-  if (e$xmin < re[1] || e$xmax > re[2] || e$ymin < re[3] || e$ymax > re[4]) {
-    return(data.frame(trees_30m = NA_integer_, canopy_nbhd = canopy_nbhd)) # partial tile
-  }
-  w <- terra::crop(r, e)
   sm <- terra::focal(w, w = 3, fun = "mean", na.rm = TRUE)
   mx <- terra::focal(sm, w = 5, fun = "max", na.rm = TRUE)
   sv <- terra::values(sm, mat = FALSE)
   is_top <- which(!is.na(sv) & sv >= CANOPY_M & sv >= terra::values(mx, mat = FALSE))
-  if (!length(is_top)) return(data.frame(trees_30m = 0L, canopy_nbhd = canopy_nbhd))
+  if (!length(is_top)) return(none)
 
-  # crowns: canopy pixels go to the nearest treetop in the same canopy patch
-  can <- terra::ifel(w >= CANOPY_M, 1, NA)
-  pid <- terra::values(terra::patches(can, directions = 4), mat = FALSE)
-  cxy <- terra::xyFromCell(w, seq_len(terra::ncell(w)))
-  tops <- data.frame(cell = is_top, x = cxy[is_top, 1], y = cxy[is_top, 2], patch = pid[is_top])
-  # flat-topped crowns give several equal maxima side by side: keep one per 3 m
-  tops <- tops[!is.na(tops$patch), ]
-  keep <- rep(TRUE, nrow(tops))
-  for (i in seq_len(nrow(tops))) if (keep[i]) {
-    near <- which(sqrt((tops$x - tops$x[i])^2 + (tops$y - tops$y[i])^2) * k < 3)
-    keep[setdiff(near, i)] <- FALSE
+  can <- !is.na(v) & v >= CANOPY_M
+  pid <- canopy_patches(can, nr, nc)
+  is_top <- is_top[!is.na(pid[is_top])]
+  if (!length(is_top)) return(none)
+
+  # flat-topped crowns give several equal maxima side by side: keep one per 3 m, taking
+  # tops in cell order as the original build did
+  rr <- ceiling(3 / res)
+  off <- expand.grid(dc = -rr:rr, dr = -rr:rr)
+  off <- off[sqrt(off$dc^2 + off$dr^2) * res < 3 & !(off$dc == 0 & off$dr == 0), ]
+  off_cell <- off$dr * nc + off$dc
+  top_flag <- logical(nr * nc); top_flag[is_top] <- TRUE
+  keep <- top_flag
+  for (cell in is_top) if (keep[cell]) {
+    nb <- cell + off_cell
+    nb <- nb[nb >= 1 & nb <= nr * nc]
+    keep[nb] <- FALSE
   }
-  tops <- tops[keep, ]
-  crown_px <- integer(nrow(tops))
-  for (p in unique(tops$patch)) {
-    ti <- which(tops$patch == p)
-    pc <- which(pid == p)
-    if (length(ti) == 1) { crown_px[ti] <- length(pc); next }
-    d2 <- outer(cxy[pc, 1], tops$x[ti], "-")^2 + outer(cxy[pc, 2], tops$y[ti], "-")^2
-    crown_px[ti] <- tabulate(max.col(-d2, ties.method = "first"), nbins = length(ti))
+  tops <- which(keep & top_flag)
+
+  # crowns: nearest treetop within the same patch. A 3-D nearest-neighbour search with the
+  # patch number as a widely spaced third coordinate keeps every match inside its patch.
+  cpx <- which(can)
+  col_of <- function(cell) (cell - 1) %% nc
+  row_of <- function(cell) (cell - 1) %/% nc
+  big <- 4 * (nr + nc)
+  zt <- pid[tops] * big
+  zc <- pid[cpx] * big
+  box <- spatstat.geom::box3(c(-1, nc + 1), c(-1, nr + 1), c(min(zc) - 1, max(zc) + 1))
+  X <- spatstat.geom::pp3(col_of(cpx), row_of(cpx), zc, box)
+  Y <- spatstat.geom::pp3(col_of(tops), row_of(tops), zt, box)
+  nn <- spatstat.geom::nncross(X, Y, what = "which")
+  crown <- rep(NA_integer_, nr * nc)
+  crown[cpx] <- nn
+  xy <- terra::xyFromCell(w, tops)
+  list(trees = data.frame(x = xy[, 1], y = xy[, 2], height = sv[tops],
+                          crown_m2 = tabulate(nn, nbins = length(tops)) * res^2, cell = tops),
+       crown = crown, res_m = res)
+}
+
+# Patch number of each canopy pixel (4-connected), NA elsewhere. Same result as
+# terra::patches(directions = 4), which is very slow on tiles with many small patches.
+canopy_patches <- function(can, nr, nc) {
+  cells <- which(can)
+  idx <- integer(nr * nc); idx[cells] <- seq_along(cells)
+  col <- (cells - 1) %% nc
+  right <- cells[col < nc - 1 & can[pmin(cells + 1, nr * nc)]]
+  down <- cells[cells + nc <= nr * nc & can[pmin(cells + nc, nr * nc)]]
+  el <- cbind(c(idx[right], idx[down]), c(idx[right + 1], idx[down + nc]))
+  g <- igraph::make_graph(t(el), n = length(cells), directed = FALSE)
+  pid <- rep(NA_integer_, nr * nc)
+  pid[cells] <- igraph::components(g)$membership
+  pid
+}
+
+# ---- Canopy share ------------------------------------------------------------------------
+# Canopy and valid pixel counts on a coarse grid (CANOPY_AGG x CANOPY_AGG mosaic pixels per
+# cell). Neighbourhood canopy and suburb canopy are both sums over this grid.
+canopy_counts_tile <- function(mosaic, tile, agg = CANOPY_AGG) {
+  r <- terra::crop(mosaic, terra::ext(unlist(tile[c("xmin", "xmax", "ymin", "ymax")])), snap = "near")
+  can <- terra::aggregate(r >= CANOPY_M, agg, fun = "sum", na.rm = TRUE)
+  val <- terra::aggregate(!is.na(r), agg, fun = "sum")
+  c(can, val)
+}
+
+# Weights of a circular window of `radius_m` (ground) on a grid of `cell_m` (ground) cells:
+# the share of each cell inside the circle, from 10 x 10 sub-samples per cell.
+circle_weights <- function(radius_m, cell_m, sub = 10) {
+  n <- ceiling(radius_m / cell_m)
+  o <- (seq_len(sub) - 0.5) / sub - 0.5
+  w <- outer(-n:n, -n:n, Vectorize(function(i, j) {
+    mean(outer((i + o)^2, (j + o)^2, "+") <= (radius_m / cell_m)^2)
+  }))
+  w
+}
+
+# Canopy share within `radius_m` of each point, from the coarse count grids.
+#   counts: SpatRaster with layers canopy and valid (EPSG:3857)
+#   x, y:   points in EPSG:3857
+# The window is centred on the cell holding each point (cells are about 7.5 m across, so a
+# point is at most about 5 m from the centre of its 150 m window). Returns NA where less
+# than MIN_VALID_SHARE of the window has canopy data.
+canopy_share_at <- function(counts, x, y, radius_m = NEIGHBOURHOOD_M) {
+  lat <- y_to_lat(mean(terra::ext(counts)[3:4]))
+  cell_m <- terra::res(counts)[1] * merc_k(lat)
+  w <- circle_weights(radius_m, cell_m)
+  n <- (nrow(w) - 1) / 2
+  can <- terra::as.matrix(counts[[1]], wide = TRUE)
+  val <- terra::as.matrix(counts[[2]], wide = TRUE)
+  can[is.na(can)] <- 0; val[is.na(val)] <- 0
+  rc <- terra::rowColFromCell(counts, terra::cellFromXY(counts, cbind(x, y)))
+  nr <- nrow(can); nc <- ncol(can)
+  ok <- which(!is.na(rc[, 1]))
+  r0 <- rc[ok, 1]; c0 <- rc[ok, 2]
+  s_can <- s_val <- numeric(length(ok))
+  for (di in -n:n) for (dj in -n:n) {
+    wt <- w[di + n + 1, dj + n + 1]
+    if (wt == 0) next
+    r <- pmin(pmax(r0 + di, 1L), nr); cc <- pmin(pmax(c0 + dj, 1L), nc)
+    off <- (r0 + di != r) | (c0 + dj != cc)   # window cells outside the grid count as no data
+    idx <- (cc - 1) * nr + r
+    s_can <- s_can + wt * ifelse(off, 0, can[idx])
+    s_val <- s_val + wt * ifelse(off, 0, val[idx])
   }
-  px_m2 <- prod(terra::res(w)) * k^2
-  dist_home <- sqrt((tops$x - hxy[1])^2 + (tops$y - hxy[2])^2) * k
-  n <- sum(dist_home <= VIEW_M & crown_px * px_m2 >= MIN_CROWN_M2)
-  data.frame(trees_30m = n, canopy_nbhd = canopy_nbhd)
+  full <- sum(w) * CANOPY_AGG^2
+  out <- rep(NA_real_, length(x))
+  out[ok] <- ifelse(s_val >= MIN_VALID_SHARE * full, 100 * s_can / s_val, NA_real_)
+  out
+}
+
+# Number of treetops with a crown of at least MIN_CROWN_M2 within `radius_m` (ground) of
+# each point. Points and trees in EPSG:3857.
+trees_within <- function(trees, x, y, radius_m = VIEW_M) {
+  big <- trees[trees$crown_m2 >= MIN_CROWN_M2, ]
+  k <- merc_k(y_to_lat(y))
+  # search in Web Mercator metres with the largest stretch, then test in ground metres
+  r3857 <- radius_m / min(k)
+  X <- spatstat.geom::ppp(x, y, window = spatstat.geom::owin(range(c(x, big$x)) + c(-1, 1),
+                                                             range(c(y, big$y)) + c(-1, 1)), check = FALSE)
+  Y <- spatstat.geom::ppp(big$x, big$y, window = X$window, check = FALSE)
+  cp <- spatstat.geom::crosspairs(X, Y, rmax = r3857, what = "ijd")
+  ground <- cp$d * k[cp$i]
+  tabulate(cp$i[ground <= radius_m], nbins = length(x))
+}
+
+# ---- One home, for the app -----------------------------------------------------------------
+# The canopy heights around a point: from the local mosaic when the pipeline has been run
+# (cache/canopy/), otherwise fetched from wedge-api (needs WEDGE_API_URL). The square
+# reaches `radius_m` (ground) from the point. Returns NULL when neither is available.
+canopy_around <- function(lon, lat, radius_m, mosaic_file = mosaic_path()) {
+  xy <- sf::sf_project("EPSG:4326", "EPSG:3857", cbind(lon, lat))
+  h <- radius_m / merc_k(lat)
+  e <- terra::ext(xy[1] - h, xy[1] + h, xy[2] - h, xy[2] + h)
+  if (file.exists(mosaic_file)) {
+    r <- terra::crop(terra::rast(mosaic_file), e, snap = "out")
+    return(list(r = r, source = "mosaic"))
+  }
+  if (is.na(wedge_url())) return(NULL)
+  # wedge-api fills only the first Meta source tile (zoom 9) of a request that crosses a
+  # source-tile border. Near a border, fetch the mosaic tiles covering the square instead:
+  # they never cross one.
+  z9 <- tile_size_3857(9)
+  b <- unname(as.vector(e))  # xmin, xmax, ymin, ymax
+  crosses <- floor((b[1] + WEB_MERC_HALF) / z9) != floor((b[2] + WEB_MERC_HALF) / z9) ||
+    floor((WEB_MERC_HALF - b[4]) / z9) != floor((WEB_MERC_HALF - b[3]) / z9)
+  if (crosses) {
+    sq <- sf::st_as_sfc(sf::st_bbox(c(xmin = b[1], ymin = b[3], xmax = b[2], ymax = b[4]),
+                                    crs = sf::st_crs(3857)))
+    z <- canopy_zoom_for(lat)
+    tiles <- tiles_covering(sq, z)
+    dir <- file.path(tempdir(), "canopy_tiles")
+    failed <- fetch_canopy_tiles(tiles, z = z, dir = dir)
+    if (length(failed)) return(NULL)
+    r <- terra::crop(terra::vrt(canopy_tile_path(tiles$tx, tiles$ty, z = z, dir = dir)), e, snap = "out")
+    return(list(r = r, source = "wedge-api"))
+  }
+  f <- tempfile(fileext = ".tif")
+  resp <- tryCatch(
+    httr2::request(wedge_url()) |>
+      httr2::req_url_path("/tiff/trees") |>
+      httr2::req_body_json(list(lat = lat, lon = lon, radius = radius_m, provider = TREE_PROVIDER)) |>
+      httr2::req_timeout(60) |>
+      httr2::req_perform(path = f),
+    error = function(e) NULL)
+  if (is.null(resp) || httr2::resp_content_type(resp) != "image/tiff") return(NULL)
+  list(r = terra::rast(f), source = "wedge-api")
+}
+
+# The trees and canopy behind one home's "3" and "30" measures, as map layers (EPSG:4326):
+#   trees:  every treetop within VIEW_M, numbered when it counts (crown >= MIN_CROWN_M2)
+#   crowns: the crown of each of those trees, from the canopy-height pixels
+#   canopy: canopy (>= CANOPY_M) inside the NEIGHBOURHOOD_M circle, as polygons
+#   view, nbhd: the two circles
+# plus canopy_pct, the canopy share of the 150 m circle counted pixel by pixel.
+#   r: canopy heights around the home (from canopy_around()), reaching at least
+#      NEIGHBOURHOOD_M + TREE_HALO_M from it.
+home_tree_detail <- function(r, lon, lat, trees = NULL, n_rule = NULL) {
+  xy <- sf::sf_project("EPSG:4326", "EPSG:3857", cbind(lon, lat))
+  k <- merc_k(lat)
+  ft <- find_trees(r, lat)
+  local <- ft$trees
+  local$id <- seq_len(nrow(local))
+  local$dist_m <- sqrt((local$x - xy[1])^2 + (local$y - xy[2])^2) * k
+
+  # Tree tops come from the full-build cache when it is available, because a local crop can
+  # merge or split a crown at its edge. The crop still supplies the actual crown polygons.
+  t <- if (is.null(trees)) local[local$dist_m <= VIEW_M, , drop = FALSE] else {
+    trees$dist_m <- sqrt((trees$x - xy[1])^2 + (trees$y - xy[2])^2) * k
+    trees[trees$dist_m <= VIEW_M, , drop = FALSE]
+  }
+  t <- t[order(-(t$crown_m2 >= MIN_CROWN_M2), t$dist_m), , drop = FALSE]
+  t$id <- seq_len(nrow(t))
+  t$counts <- t$crown_m2 >= MIN_CROWN_M2
+  t$extra <- rep(FALSE, nrow(t))
+  # the rule count is authoritative: never number or darken more trees than it reports
+  if (!is.null(n_rule) && !is.na(n_rule) && sum(t$counts) > n_rule) {
+    keep <- which(t$counts)[seq_len(n_rule)]
+    extra <- setdiff(which(t$counts), keep)
+    t$counts[extra] <- FALSE
+    t$extra[extra] <- TRUE
+  }
+  t$n <- ifelse(t$counts, cumsum(t$counts), NA_integer_)
+  near <- t
+
+  circle <- function(radius_m) {
+    sf::st_buffer(sf::st_sfc(sf::st_point(xy[1, ]), crs = 3857), radius_m / k, nQuadSegs = 32)
+  }
+  view <- circle(VIEW_M)
+  nbhd <- circle(NEIGHBOURHOOD_M)
+
+  # Match each tree top to the local detection so its crown can be drawn. Global and local
+  # tops are the same pixel, so a couple of metres is ample; an unmatched top still gets a
+  # point, just no crown polygon.
+  local_id <- integer(nrow(near))
+  if (nrow(local)) for (i in seq_len(nrow(near))) {
+    dd <- sqrt((local$x - near$x[i])^2 + (local$y - near$y[i])^2)
+    j <- which.min(dd)
+    if (length(j) && dd[j] <= 2) local_id[i] <- local$id[j]
+  }
+
+  # crowns of the trees whose top is within VIEW_M
+  cr <- terra::rast(r)
+  cv <- rep(NA_integer_, length(ft$crown))
+  for (i in seq_len(nrow(near))) if (local_id[i] > 0) cv[ft$crown == local_id[i]] <- near$id[i]
+  terra::values(cr) <- cv
+  crowns <- if (any(!is.na(cv))) terra::as.polygons(cr, dissolve = TRUE) else NULL
+  crowns <- if (is.null(crowns) || !nrow(crowns)) NULL else sf::st_as_sf(crowns)
+  if (!is.null(crowns)) {
+    names(crowns)[1] <- "id"
+    i <- match(crowns$id, near$id)
+    crowns$counts <- near$counts[i]
+    crowns$counted <- ifelse(crowns$counts, "yes", "no")
+    crowns$n <- near$n[i]
+    crowns$crown_m2 <- near$crown_m2[i]
+    crowns$tip <- ifelse(crowns$counts, sprintf("<b>Tree %d</b><br>crown %.0f m²", crowns$n, crowns$crown_m2),
+                         ifelse(near$extra[i], sprintf("Crown %.0f m²; the full build counts only %s trees here",
+                                                       crowns$crown_m2, if (is.null(n_rule)) "the rule's" else n_rule),
+                                sprintf("Crown %.0f m², under %g m²: not counted", crowns$crown_m2, MIN_CROWN_M2)))
+  }
+
+  # canopy inside the neighbourhood circle, and its share counted pixel by pixel
+  inside <- terra::rasterize(terra::vect(nbhd), r, touches = FALSE)
+  v <- terra::values(r, mat = FALSE)
+  inn <- !is.na(terra::values(inside, mat = FALSE)) & !is.na(v)
+  canopy_pct <- if (any(inn)) 100 * mean(v[inn] >= CANOPY_M) else NA_real_
+  cm <- terra::rast(r); terra::values(cm) <- ifelse(inn & v >= CANOPY_M, 1, NA)
+  canopy <- terra::as.polygons(cm, dissolve = TRUE)
+  canopy <- if (nrow(canopy)) sf::st_as_sf(canopy) else NULL
+
+  to_ll <- function(g) if (is.null(g)) NULL else sf::st_transform(g, 4326)
+  trees <- if (nrow(near)) sf::st_as_sf(near, coords = c("x", "y"), crs = 3857) else NULL
+  if (!is.null(trees)) {
+    trees$counted <- ifelse(trees$counts, "yes", "no")
+    trees$label <- ifelse(trees$counts & trees$n <= 3, as.character(trees$n), "")
+    trees$tip <- ifelse(trees$counts,
+                        sprintf("<b>Tree %d</b><br>%.0f m tall, crown %.0f m², %.0f m from the home", trees$n,
+                                trees$height, trees$crown_m2, trees$dist_m),
+                        ifelse(trees$extra,
+                               sprintf("%.0f m tall, crown %.0f m²; the full build counts only %s trees here",
+                                       trees$height, trees$crown_m2, if (is.null(n_rule)) "the rule's" else n_rule),
+                               sprintf("Treetop %.0f m tall, crown %.0f m² (under %g m²: not counted)", trees$height,
+                                       trees$crown_m2, MIN_CROWN_M2)))
+  }
+  list(trees = to_ll(trees), crowns = to_ll(crowns), canopy = to_ll(canopy),
+       view = to_ll(sf::st_sf(geometry = view)), nbhd = to_ll(sf::st_sf(geometry = nbhd)),
+       canopy_pct = canopy_pct, n_counted = sum(near$counts),
+       n_small = sum(!near$counts & !near$extra), n_extra = sum(near$extra))
 }

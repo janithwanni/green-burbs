@@ -1,8 +1,9 @@
-# How green is my suburb? Melbourne suburbs against the 3-30-300 rule
+# How green is my suburb? Melbourne and Brisbane suburbs against the 3-30-300 rule
 # (Konijnendijk 2023, doi:10.1007/s11676-022-01523-z):
 #   3 trees in view of every home, 30% canopy in every neighbourhood,
 #   no more than 300 m to a public green space.
-# Reads only data/*.rds, built by data-raw/01..05.
+# Reads data/<region>/*.rds, built by data-raw/01..05 (one run per region, GB_REGION), and
+# R/route_app.R (routes a clicked home on the walking network; needs igraph, not Java).
 
 library(shiny)
 library(bslib)
@@ -10,20 +11,125 @@ library(mapgl)
 library(sf)
 sf_use_s2(FALSE)
 
-suburbs <- readRDS("data/green_suburbs.rds")
-parks <- readRDS("data/parks_ll.rds")
-homes <- readRDS("data/homes.rds")
-entrances <- readRDS("data/entrances_ll.rds")
-choices <- readRDS("data/walk_choices.rds")   # per home: best entrance of each park routed, ranked
-routes <- readRDS("data/walk_routes.rds")     # per home: walks to the 3 closest parks
-settings <- readRDS("data/settings.rds")      # what the data was built with
+source("R/route_app.R")
+source("R/config.R")
+source("R/trees.R")
 
-# Suburbs use a blue scale so the green parks stay clearly visible on top
-BLUES <- c("#f1f5fb", "#cfdcef", "#9fb9de", "#6b93c7", "#3f6ea9", "#1f4a80")
+APP_SEARCH_M <- 3000      # a clicked home is routed over the network within this distance
+APP_CHOICES <- 8          # green spaces listed per home
+APP_ROUTES <- 3           # walks drawn per home
+
+# Regions with data built (data/<region>/homes.rds)
+APP_REGIONS <- names(REGIONS)[file.exists(file.path("data", names(REGIONS), "homes.rds"))]
+if (!length(APP_REGIONS)) stop("No region data in data/<region>/; run data-raw/run_all.R first")
+
+# ---- Colours -----------------------------------------------------------------------
+# Suburb maps are stepped, not a smooth gradient, and split at each rule's pass line:
+# red below, blue above. The blue arm is the reference sequential ramp; the red arm is the
+# reference red hue at the same lightness steps, so both sides step evenly.
+RED <- c("#90121b", "#da3a3d", "#f6978f")          # far below .. just below the line
+BLUE <- c("#84b9f3", "#257de0", "#0f4a96")         # just above .. far above the line
+SEQ_BLUE <- c("#b6d5f8", "#6aabf1", "#257de0", "#1757ac", "#0e3d7e")
+NA_FILL <- "#e5e5e5"
 PARK_BIG <- "#2e9a47"   # green space >= 1 ha (counts for the 300 m rule)
 PARK_SMALL <- "#9fd8a8" # smaller parks
 ACCENT <- "#2e7d32"
-RULE_COLS <- c("#c2410c", "#f59e0b", "#84cc16", "#15803d") # homes meeting 0..3 rules
+MEETS <- "#1b64be"      # home meets the rule shown
+FAILS <- "#b8262c"      # home doesn't
+RULE_COLS <- c(RED[1], RED[3], BLUE[1], BLUE[3]) # homes meeting 0..3 rules
+
+# One entry per colour-by option. `breaks` are the class boundaries; `pass` is the rule's
+# line (for 3 trees and 300 m a suburb gets its tick when half its homes meet the rule,
+# i.e. the typical home does). `home_rule` colours the home dots.
+METRICS <- list(
+  pct_all = list(label = "3-30-300", legend = "Homes meeting all three rules",
+                 breaks = c(5, 10, 20, 30), cols = SEQ_BLUE, pass = NULL, home_rule = "rules_met"),
+  pct_3 = list(label = "3 trees", legend = "Homes with 3+ trees within 30 m",
+               breaks = c(20, 35, 50, 65, 80), cols = c(RED, BLUE), pass = 50, home_rule = "meets_3",
+               pass_why = "from here half the homes, so the typical home, have 3+ trees within 30 m"),
+  tree_cover_pct = list(label = "30% canopy", legend = "Suburb tree canopy",
+                        breaks = c(10, 20, 30, 40, 50), cols = c(RED, BLUE), pass = 30, home_rule = "meets_30",
+                        pass_why = "the 30% canopy target"),
+  pct_300 = list(label = "300 m park", legend = "Homes within a 300 m walk of a 1 ha+ green space",
+                 breaks = c(20, 35, 50, 65, 80), cols = c(RED, BLUE), pass = 50, home_rule = "meets_300",
+                 pass_why = "from here half the homes, so the typical home, are within a 300 m walk")
+)
+
+fill_color <- function(k) {
+  m <- METRICS[[k]]
+  step_expr(column = k, base = m$cols[1], values = m$breaks, stops = m$cols[-1], na_color = NA_FILL)
+}
+
+# Home dots: how many rules each home meets (3-30-300), or whether it meets the rule shown
+home_color <- function(k) {
+  r <- METRICS[[k]]$home_rule
+  if (r == "rules_met") return(match_expr("rules_met", values = 0:3, stops = RULE_COLS))
+  match_expr(r, values = c("yes", "no"), stops = c(MEETS, FAILS), default = "#9e9e9e")
+}
+
+# ---- Region data --------------------------------------------------------------------
+# Each region is loaded once, on first use, and shared by every session.
+.regions <- new.env()
+get_region <- function(id) {
+  if (!is.null(.regions[[id]])) return(.regions[[id]])
+  dir <- file.path("data", id)
+  g <- list(id = id, name = REGIONS[[id]]$name, state = REGIONS[[id]]$state)
+  g$suburbs <- readRDS(file.path(dir, "green_suburbs.rds"))
+  g$parks <- readRDS(file.path(dir, "parks_ll.rds"))
+  g$entrances <- readRDS(file.path(dir, "entrances_ll.rds"))
+  g$settings <- readRDS(file.path(dir, "settings.rds"))
+  g$anet <- read_app_network(file.path(dir, "walk_network.rds"))
+  g$graph <- walk_graph(g$anet)
+  g$mosaic <- mosaic_path(id)
+
+  # What homes.rds leaves out to stay small: the row number is the home's id
+  h <- readRDS(file.path(dir, "homes.rds"))
+  h$point_id <- seq_len(nrow(h))
+  h$suburb_id <- as.character(h$suburb_id)
+  h$park_id <- as.character(h$park_id)
+  h$entrance_id <- as.character(h$entrance_id)
+  xy <- sf_project("EPSG:4326", sprintf("EPSG:%d", g$anet$crs), cbind(h$lon, h$lat))
+  h$x <- xy[, 1]
+  h$y <- xy[, 2]
+  h$park_name <- g$parks$name[match(h$park_id, g$parks$park_id)]
+  h$entrance_type <- ifelse(h$inside_park, "inside", g$entrances$type[match(h$entrance_id, g$entrances$entrance_id)])
+  h$meets_3 <- h$trees_30m >= 3
+  h$meets_30 <- h$canopy_nbhd >= 30
+  h$meets_300 <- h$walk_m <= g$settings$routing$PARK_M
+  h$rules_met <- rowSums(cbind(h$meets_3, h$meets_30, h$meets_300), na.rm = TRUE)
+  g$homes <- h
+  g$homes_by_suburb <- split(seq_len(nrow(h)), h$suburb_id)
+  g$ents <- st_drop_geometry(g$entrances)[, c("entrance_id", "park_id", "type", "seg", "t", "snap_m", "x", "y")]
+
+  # The full-build treetops are loaded on the first tree click, not at start. They keep the
+  # app's tree count aligned with the rule value; the local crop supplies the actual crown
+  # polygons. Without the cache the tree view falls back to the local detector.
+  g$tree_tops <- local({
+    tops <- NULL; loaded <- FALSE
+    f <- file.path("cache", id, "treetops.rds")
+    function() {
+      if (!loaded) { loaded <<- TRUE; tops <<- if (file.exists(f)) readRDS(f) else NULL }
+      tops
+    }
+  })
+
+  s <- g$suburbs
+  for (k in names(METRICS)) {
+    s[[paste0("rank_", k)]] <- rank(-s[[k]], ties.method = "min", na.last = "keep")
+    s[[paste0("tip_", k)]] <- sprintf("<b>%s</b><br>%s", s$suburb_name, fmt_pct(s[[k]]))
+  }
+  g$suburbs <- s
+  g$N <- nrow(s)
+  g$bounds <- unname(st_bbox(s))
+
+  g$parks$kind <- ifelse(g$parks$is_1ha, "1 ha or more", "Under 1 ha")
+  g$parks$tip <- sprintf("<b>%s</b><br>%s%s", g$parks$name, g$parks$size,
+                         ifelse(g$parks$is_1ha, " · counts for the 300 m rule", ""))
+  g$entrances$tip <- sprintf("<b>Entrance: %s</b><br>%s<br>%s", tolower(ENTRANCE_TYPES[g$entrances$type]),
+                             g$entrances$detail, g$parks$name[match(g$entrances$park_id, g$parks$park_id)])
+  assign(id, g, envir = .regions)
+  g
+}
 
 # How a walk's end point was found; see docs/METHODS.md
 ENTRANCE_TYPES <- c(gate = "Mapped gate or entrance", path = "Path or street meets the park edge",
@@ -44,50 +150,44 @@ fmt_walk <- function(m, s) ifelse(m == 0, "Inside the green space", sprintf("%s 
 fmt_pct <- function(x) sprintf("%.0f%%", x)
 tick <- function(ok) if (isTRUE(ok)) "✓" else "✗"
 
-# One entry per colour-by option
-METRICS <- list(
-  pct_all = list(label = "3-30-300", legend = "Homes meeting all three rules", stops = c(0, 20, 40, 60, 80, 100)),
-  pct_3 = list(label = "3 trees", legend = "Homes with 3+ trees within 30 m", stops = c(0, 20, 40, 60, 80, 100)),
-  tree_cover_pct = list(label = "30% canopy", legend = "Suburb tree canopy (target 30%)", stops = c(0, 10, 20, 30, 45, 60)),
-  pct_300 = list(label = "300 m park", legend = "Homes within 300 m walk of a 1 ha+ green space", stops = c(0, 20, 40, 60, 80, 100))
-)
-
-for (k in names(METRICS)) {
-  suburbs[[paste0("rank_", k)]] <- rank(-suburbs[[k]], ties.method = "min", na.last = "keep")
-  suburbs[[paste0("tip_", k)]] <- sprintf("<b>%s</b><br>%s", suburbs$suburb_name, fmt_pct(suburbs[[k]]))
-}
-N <- nrow(suburbs)
-all_bounds <- unname(st_bbox(suburbs))
-
-fill_color <- function(k) {
-  interpolate(column = k, values = METRICS[[k]]$stops, stops = BLUES, na_color = "#e5e5e5")
+# Homes of one suburb as sf, for the map
+suburb_homes <- function(g, id) {
+  h <- g$homes[g$homes_by_suburb[[id]], ]
+  h$tip <- sprintf(
+    "<b>%s</b><br>%d of 3 rules met: %s %s trees · %s %s canopy · %s %s walk<br><i>Click for its 3 trees, 30%% canopy circle and 300 m walk</i>",
+    htmltools::htmlEscape(h$label), h$rules_met,
+    vapply(h$meets_3, tick, ""), ifelse(is.na(h$trees_30m), "?", h$trees_30m),
+    vapply(h$meets_30, tick, ""), ifelse(is.na(h$canopy_nbhd), "?", fmt_pct(h$canopy_nbhd)),
+    vapply(h$meets_300, tick, ""), ifelse(is.na(h$walk_m), "?", fmt_m(h$walk_m))
+  )
+  yn <- function(x) ifelse(is.na(x), "na", ifelse(x, "yes", "no"))
+  h$meets_3 <- yn(h$meets_3); h$meets_30 <- yn(h$meets_30); h$meets_300 <- yn(h$meets_300)
+  st_as_sf(h[, c("point_id", "rules_met", "meets_3", "meets_30", "meets_300", "tip", "lon", "lat")],
+           coords = c("lon", "lat"), crs = 4326)
 }
 
-parks$kind <- ifelse(parks$is_1ha, "1 ha or more", "Under 1 ha")
-parks$tip <- sprintf("<b>%s</b><br>%s%s", parks$name, parks$size,
-                     ifelse(parks$is_1ha, " · counts for the 300 m rule", ""))
-
-homes$tip <- sprintf(
-  "<b>%d of 3 rules met</b><br>%s %s trees within 30 m<br>%s %s canopy within 150 m<br>%s %s to %s<br><i>Click to see how this was chosen</i>",
-  homes$rules_met,
-  vapply(homes$meets_3, tick, ""), ifelse(is.na(homes$trees_30m), "?", homes$trees_30m),
-  vapply(homes$meets_30, tick, ""), ifelse(is.na(homes$canopy_nbhd), "?", fmt_pct(homes$canopy_nbhd)),
-  vapply(homes$meets_300, tick, ""), ifelse(is.na(homes$walk_m), "?", fmt_m(homes$walk_m)), homes$park_name
-)
-homes$rules_met[is.na(homes$rules_met)] <- 0
-
-# Walks: the GraphHopper path (solid) and the off-network legs at each end (dashed)
-routes$suburb_id <- homes$suburb_id[match(routes$home_id, homes$home_id)]
-routes$tip <- sprintf("<b>%s</b><br>%s<br>to: %s<br>choice %d for this home",
-                      routes$park_name, fmt_walk(routes$walk_m, routes$walk_s),
-                      tolower(ENTRANCE_TYPES[routes$entrance_type]), routes$rank)
-connectors <- st_sf(home_id = routes$home_id, rank = routes$rank, suburb_id = routes$suburb_id,
-                    geometry = routes$connectors)
-connectors <- connectors[!st_is_empty(connectors), ]
-routes$connectors <- NULL
-
-entrances$tip <- sprintf("<b>Entrance: %s</b><br>%s<br>%s", tolower(ENTRANCE_TYPES[entrances$type]),
-                         entrances$detail, parks$name[match(entrances$park_id, parks$park_id)])
+# Walks from one home, routed on demand over the network: the best entrance of each green
+# space reached, and the walks to the closest few
+home_walk <- function(g, h) {
+  radius <- max(APP_SEARCH_M, 1.5 * h$walk_m + 500, na.rm = TRUE)
+  ch <- home_choices(g$graph, g$anet, list(seg = h$seg, t = h$t, x = h$x, y = h$y), g$ents, radius,
+                     n_choices = APP_CHOICES, n_routes = APP_ROUTES)
+  ch$choices$park_name <- g$parks$name[match(ch$choices$park_id, g$parks$park_id)]
+  r <- ch$routes
+  if (nrow(r)) {
+    r$park_name <- g$parks$name[match(r$park_id, g$parks$park_id)]
+    r$walk_s <- r$walk_m / (g$settings$routing$WALK_KMH / 3.6)
+    r$tip <- sprintf("<b>%s</b><br>%s<br>to: %s<br>choice %d for this home",
+                     htmltools::htmlEscape(r$park_name), fmt_walk(r$walk_m, r$walk_s),
+                     tolower(ENTRANCE_TYPES[r$type]), r$rank)
+    conn <- st_sf(rank = r$rank, geometry = st_transform(r$connectors, 4326))
+    r$connectors <- NULL
+    ch$routes <- st_transform(r, 4326)
+    ch$connectors <- conn[!st_is_empty(conn), ]
+  }
+  ch$radius <- radius
+  ch
+}
 
 # ---- UI ---------------------------------------------------------------------
 
@@ -139,9 +239,22 @@ html, body { height: 100%; }
 .metric-toggle input:checked + span { background: #1f4a80; color: #fff; }
 .legend-box { position: absolute; top: 60px; left: 12px; z-index: 5; background: #fff; border-radius: 8px;
               padding: 8px 10px; box-shadow: 0 1px 4px rgba(0,0,0,.15); font-size: .75rem; color: #555; width: 250px; }
-.legend-bar { position: relative; height: 8px; border-radius: 4px; margin: 4px 0; }
-.legend-bar .target { position: absolute; top: -3px; width: 2px; height: 14px; background: #111; }
-.legend-ends { display: flex; justify-content: space-between; }
+.steps { display: flex; gap: 2px; margin: 6px 0 2px; }
+.steps .st { flex: 1; height: 10px; }
+.steps .st:first-child { border-radius: 3px 0 0 3px; } .steps .st:last-child { border-radius: 0 3px 3px 0; }
+.steps .st.pass { box-shadow: -2px 0 0 #111; }
+.step-labels { position: relative; height: 13px; font-size: .68rem; color: #666; font-variant-numeric: tabular-nums; }
+.step-labels span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+.step-labels span.pass { color: #111; font-weight: 600; }
+.pass-note { display: flex; justify-content: space-between; font-size: .7rem; margin-top: 3px; }
+.pass-note .no { color: #b8262c; } .pass-note .ok { color: #1b64be; }
+.region-toggle .shiny-options-group { display: flex; gap: 4px; }
+.region-toggle .radio-inline { margin: 0 !important; padding: 0 !important; }
+.region-toggle input { display: none; }
+.region-toggle .radio-inline span { display: block; padding: 4px 12px; border-radius: 7px; cursor: pointer;
+                                    font-size: .85rem; color: #444; border: 1px solid #e3e3e3; }
+.region-toggle input:checked + span { background: #1f4a80; color: #fff; border-color: #1f4a80; }
+.region-toggle .shiny-input-container { margin: 0 0 10px; }
 .key { margin-top: 6px; display: flex; align-items: center; gap: 6px; }
 .key .sw { display: inline-block; width: 14px; height: 10px; border-radius: 2px; }
 .key .ln { display: inline-block; width: 18px; height: 3px; background: #1b3a1f; border-radius: 2px; }
@@ -151,6 +264,10 @@ html, body { height: 100%; }
 .key .dash { display: inline-block; width: 18px; border-top: 2px dashed #1b3a1f; }
 .key .ent { display: inline-block; width: 8px; height: 8px; border-radius: 50%; border: 1px solid #fff;
             box-shadow: 0 0 0 1px #999; }
+.key .ring { display: inline-block; width: 12px; height: 12px; border-radius: 50%; border: 2px solid; background: transparent; }
+.key .num { display: inline-block; width: 14px; height: 14px; border-radius: 50%; background: #15803d; color: #fff;
+            font-size: .55rem; font-weight: 700; line-height: 14px; text-align: center; }
+.choices.trees td:first-child, .choices.trees th:first-child { width: 18px; }
 .choices { width: 100%; font-size: .82rem; border-collapse: collapse; margin-top: 6px; }
 .choices th { color: #777; font-weight: 500; text-align: left; padding: 4px 4px; border-bottom: 1px solid #eee; }
 .choices td { padding: 5px 4px; border-bottom: 1px solid #f3f3f3; vertical-align: top; }
@@ -189,9 +306,12 @@ ui <- page_fillable(
     div(class = "panel",
       div(class = "panel-head",
         h1("How green is my suburb?"),
-        div(class = "sub", "Melbourne suburbs against the 3-30-300 rule"),
-        selectizeInput("search", NULL, width = "100%",
-                       choices = c("", sort(suburbs$suburb_name)),
+        div(class = "sub", textOutput("subtitle", inline = TRUE)),
+        if (length(APP_REGIONS) > 1)
+          div(class = "region-toggle",
+              radioButtons("region", NULL, inline = TRUE, selected = APP_REGIONS[1],
+                           choiceNames = lapply(APP_REGIONS, \(r) REGIONS[[r]]$name), choiceValues = APP_REGIONS)),
+        selectizeInput("search", NULL, width = "100%", choices = NULL,
                        options = list(placeholder = "Search a suburb"))
       ),
       div(class = "panel-body", uiOutput("panel"))
@@ -203,78 +323,129 @@ ui <- page_fillable(
 
 server <- function(input, output, session) {
   selected <- reactiveVal(NULL) # suburb_id
+  rg <- reactive(get_region(input$region %||% APP_REGIONS[1]))
+
+  output$subtitle <- renderText(sprintf("%s suburbs against the 3-30-300 rule", rg()$name))
+
+  # A new region starts from its overview: clear the selection and refill the search box
+  observeEvent(rg(), {
+    selected(NULL)
+    updateSelectizeInput(session, "search", choices = c("", sort(rg()$suburbs$suburb_name)), selected = "",
+                         server = TRUE)
+  })
 
   output$map <- renderMaplibre({
+    g <- rg()
     k <- isolate(input$metric) %||% "pct_all"
-    maplibre(style = carto_style("positron"), bounds = all_bounds) |>
+    maplibre(style = carto_style("positron"), bounds = g$bounds) |>
       add_navigation_control(position = "bottom-right", show_compass = FALSE) |>
       add_fill_layer(
-        id = "suburbs", source = suburbs,
-        fill_color = fill_color(k), fill_opacity = 0.75,
+        id = "suburbs", source = g$suburbs,
+        fill_color = fill_color(k), fill_opacity = 0.8,
         tooltip = paste0("tip_", k),
         before_id = "road_service_case"
       ) |>
       # Parks are always shown, above the suburb shading
       add_fill_layer(
-        id = "parks", source = parks,
+        id = "parks", source = g$parks,
         fill_color = match_expr("kind", values = c("1 ha or more", "Under 1 ha"),
                                 stops = c(PARK_BIG, PARK_SMALL), default = PARK_SMALL),
         fill_opacity = 0.85, fill_outline_color = "#1e6b33", tooltip = "tip",
         hover_options = list(fill_opacity = 1), before_id = "road_service_case"
       ) |>
-      add_line_layer(id = "suburb-lines", source = suburbs, line_color = "#ffffff",
+      add_line_layer(id = "suburb-lines", source = g$suburbs, line_color = "#ffffff",
                      line_width = 0.8, line_opacity = 0.9) |>
-      add_line_layer(id = "selected-line", source = suburbs, line_color = "#111111",
+      add_line_layer(id = "selected-line", source = g$suburbs, line_color = "#111111",
                      line_width = 2.4, filter = list("==", list("get", "suburb_id"), ""))
   })
 
   observeEvent(input$metric, {
-    maplibre_proxy("map") |>
+    p <- maplibre_proxy("map") |>
       set_paint_property("suburbs", "fill-color", fill_color(input$metric)) |>
       set_tooltip("suburbs", paste0("tip_", input$metric))
+    if (!is.null(selected())) p <- tryCatch(set_paint_property(p, "homes", "circle-color", home_color(input$metric)),
+                                            error = function(e) p)
   }, ignoreInit = TRUE)
 
   output$legend <- renderUI({
     k <- input$metric
-    st <- METRICS[[k]]$stops
-    target <- if (k == "tree_cover_pct") 30 else NULL
+    m <- METRICS[[k]]
+    lo <- c(0, m$breaks)
+    hi <- c(m$breaks, 100)
+    pass_i <- if (is.null(m$pass)) NA else match(m$pass, lo)
+    steps <- div(class = "steps", lapply(seq_along(m$cols), function(i)
+      span(class = paste("st", if (isTRUE(i == pass_i)) "pass"), style = sprintf("background:%s", m$cols[i]),
+           title = sprintf("%g-%g%%", lo[i], hi[i]))))
+    # label each boundary between steps, at that boundary
+    n <- length(m$cols)
+    labels <- div(class = "step-labels", lapply(seq_along(m$breaks), function(i)
+      span(class = if (isTRUE(m$breaks[i] == m$pass)) "pass", style = sprintf("left:%.2f%%", 100 * i / n),
+           fmt_pct(m$breaks[i]))))
+    home_key <- if (m$home_rule == "rules_met") {
+      div(class = "key dots", "Homes:",
+          lapply(3:0, \(i) span(span(class = "dot", style = sprintf("background:%s", RULE_COLS[i + 1])),
+                                sprintf(" %d rule%s", i, if (i == 1) "" else "s"))))
+    } else {
+      div(class = "key dots", "Homes:",
+          span(span(class = "dot", style = sprintf("background:%s", MEETS)), " meet this rule"),
+          span(span(class = "dot", style = sprintf("background:%s", FAILS)), " don't"))
+    }
+    tree_key <- tagList(
+      div(class = "key", span(class = "sw", style = "background:#86efac;border:1px solid #16a34a"),
+          sprintf("Canopy at least %g m tall", CANOPY_M)),
+      div(class = "key", span(class = "sw", style = "background:#15803d"),
+          sprintf("Counted tree crown (%g m²+)", MIN_CROWN_M2)),
+      div(class = "key", span(class = "sw", style = "background:#94a3b8"),
+          "Crown not counted (small or above the rule count)"),
+      div(class = "key", span(class = "ring", style = "border-color:#1d4ed8"),
+          sprintf("%g m tree search", VIEW_M)),
+      div(class = "key", span(class = "ring", style = "border-color:#b45309"),
+          sprintf("%g m canopy circle (30%% rule)", NEIGHBOURHOOD_M)),
+      div(class = "key", span(class = "num", "1"), "First 3 counted trees numbered")
+    )
+    walk_key <- tagList(
+      div(class = "key", span(class = "ln"), "Walk to this home's nearest 1 ha+ green space entrance"),
+      div(class = "key", span(class = "dash"), "Off the path network (counted at the park end only)"),
+      div(class = "key dots", "Entrances:",
+          lapply(names(ENTRANCE_COLS), \(t) span(span(class = "ent", style = sprintf("background:%s", ENTRANCE_COLS[[t]])),
+                                               paste0(" ", t))))
+    )
     tagList(
-      div(METRICS[[k]]$legend),
-      div(class = "legend-bar",
-          style = sprintf("background: linear-gradient(to right, %s);", paste(BLUES, collapse = ", ")),
-          if (!is.null(target))
-            span(class = "target", style = sprintf("left: calc(%.1f%% - 1px);", 100 * (target - st[1]) / (max(st) - st[1])))),
-      div(class = "legend-ends", span(fmt_pct(st[1])), if (!is.null(target)) span("30% target"),
-          span(paste0(fmt_pct(max(st)), if (k == "tree_cover_pct") "+"))),
+      div(tags$b(m$legend)),
+      steps, labels,
+      if (!is.null(m$pass)) tagList(
+        div(class = "pass-note", span(class = "no", "✗ misses the rule"), span(class = "ok", "meets it ✓")),
+        div(class = "muted", sprintf("Line at %s%%: %s.", m$pass, m$pass_why))),
+      if (k == "tree_cover_pct")
+        div(class = "muted", "Whole suburb; each home is judged on its own 150 m circle."),
       div(class = "key", span(class = "sw", style = sprintf("background:%s", PARK_BIG)), "Green space, 1 ha or more"),
       div(class = "key", span(class = "sw", style = sprintf("background:%s", PARK_SMALL)), "Smaller park"),
-      if (!is.null(selected())) tagList(
-        div(class = "key", span(class = "ln"), "Walk to nearest 1 ha+ green space entrance"),
-        div(class = "key", span(class = "dash"), "Off the path network (not counted)"),
-        div(class = "key dots", "Entrances:",
-            lapply(names(ENTRANCE_COLS), \(t) span(span(class = "ent", style = sprintf("background:%s", ENTRANCE_COLS[[t]])),
-                                                 paste0(" ", t)))),
-        div(class = "key dots", "Homes:",
-            lapply(3:0, \(i) span(span(class = "dot", style = sprintf("background:%s", RULE_COLS[i + 1])),
-                                  sprintf(" %d rule%s", i, if (i == 1) "" else "s"))))
-      )
+      if (!is.null(selected())) {
+        if (!is.null(home_sel()) && identical(home_view(), "trees")) tagList(tree_key, home_key)
+        else if (!is.null(home_sel())) tagList(walk_key, home_key)
+        else home_key
+      } else {
+        div(class = "muted", "Click a suburb, then a home, to see its own 3 trees, 30% canopy circle and 300 m walk.")
+      }
     )
   })
 
   # Selection: map click, search box, ranking list; clicking a home shows its choices
-  home_sel <- reactiveVal(NULL) # home_id
+  home_sel <- reactiveVal(NULL) # point_id
 
   observeEvent(input$map_feature_click, {
     f <- input$map_feature_click
-    if (!is.null(f) && identical(f$layer, "homes")) home_sel(f$properties$home_id)
+    if (!is.null(f) && identical(f$layer, "homes")) home_sel(as.integer(f$properties$point_id))
   })
   observeEvent(input$map_click, {
+    s <- rg()$suburbs
     pt <- st_sfc(st_point(c(input$map_click$lng, input$map_click$lat)), crs = 4326)
-    hit <- st_intersects(pt, suburbs)[[1]]
-    if (length(hit)) selected(suburbs$suburb_id[hit[1]])
+    hit <- st_intersects(pt, s)[[1]]
+    if (length(hit)) selected(s$suburb_id[hit[1]])
   })
   observeEvent(input$search, {
-    if (nzchar(input$search)) selected(suburbs$suburb_id[match(input$search, suburbs$suburb_name)])
+    s <- rg()$suburbs
+    if (nzchar(input$search) && input$search %in% s$suburb_name) selected(s$suburb_id[match(input$search, s$suburb_name)])
   })
   observeEvent(input$pick, selected(input$pick))
   observeEvent(input$back, {
@@ -284,112 +455,173 @@ server <- function(input, output, session) {
   observeEvent(input$back_home, home_sel(NULL))
   observeEvent(selected(), home_sel(NULL), ignoreNULL = FALSE)
 
-  SUBURB_LAYERS <- c("routes", "route-conn", "route-parks", "entrances", "homes", "best-route", "best-label")
-  HOME_LAYERS <- c("home-radius", "home-parks", "home-ent", "home-alt", "home-conn", "home-best", "home-pin")
+  # The clicked home, its walks, and (only when asked) its trees. The tree view is lazy:
+  # opening a home stays on the 300 m walk, and the canopy is read when the user switches.
+  home_view <- reactiveVal("walk")
+  observeEvent(home_sel(), home_view("walk"), ignoreNULL = FALSE)
+
+  home_info <- reactive({
+    pid <- home_sel()
+    if (is.null(pid)) return(NULL)
+    g <- rg()
+    h <- g$homes[pid, ]
+    list(home = h, walk = if (isTRUE(h$inside_park) || is.na(h$walk_m)) NULL else home_walk(g, h))
+  })
+
+  home_detail <- reactive({
+    pid <- home_sel()
+    if (is.null(pid)) return(NULL)
+    g <- rg()
+    h <- g$homes[pid, ]
+    withProgress(message = "Reading canopy heights around this home...", value = 0.2, {
+      r <- tryCatch(canopy_around(h$lon, h$lat, HOME_DETAIL_M, mosaic_file = g$mosaic), error = function(e) {
+        message("canopy_around: ", conditionMessage(e)); NULL
+      })
+      d <- if (is.null(r)) NULL else tryCatch(
+        home_tree_detail(r$r, h$lon, h$lat, trees = g$tree_tops(), n_rule = h$trees_30m), error = function(e) {
+        message("home_tree_detail: ", conditionMessage(e)); NULL
+      })
+      if (!is.null(d)) d$source <- r$source
+      d
+    })
+  })
+
+  observeEvent(input$show_trees, home_view("trees"))
+  observeEvent(input$show_walk, home_view("walk"))
+
+  SUBURB_LAYERS <- c("route-parks", "entrances", "homes")
+  HOME_LAYERS <- c("home-parks", "home-ent", "home-alt", "home-conn", "home-best", "home-pin",
+                   "home-nbhd", "home-view", "home-canopy", "home-crown", "home-tree", "home-tree-label")
 
   observeEvent(selected(), ignoreNULL = FALSE, {
     p <- maplibre_proxy("map")
     for (id in c(HOME_LAYERS, SUBURB_LAYERS)) p <- clear_layer(p, id)
     id <- selected()
+    g <- isolate(rg())
     if (is.null(id)) {
       p |>
         set_filter("selected-line", list("==", list("get", "suburb_id"), "")) |>
-        set_paint_property("suburbs", "fill-opacity", 0.75) |>
-        fit_bounds(all_bounds, animate = TRUE)
+        set_paint_property("suburbs", "fill-opacity", 0.8) |>
+        fit_bounds(g$bounds, animate = TRUE)
       return()
     }
-    sub <- suburbs[suburbs$suburb_id == id, ]
-    r <- routes[routes$suburb_id == id & routes$rank == 1, ]
-    cn <- connectors[connectors$suburb_id == id & connectors$rank == 1, ]
-    pk <- parks[parks$park_id %in% r$park_id, ]
-    ent <- entrances[entrances$park_id %in% r$park_id, ]
-    h <- homes[homes$suburb_id == id, ]
-    p <- p |>
+    sub <- g$suburbs[g$suburbs$suburb_id == id, ]
+    h <- suburb_homes(g, id)
+    # the green spaces this suburb's homes walk to, and their entrances
+    near <- unique(g$homes$park_id[g$homes_by_suburb[[id]]])
+    pk <- g$parks[g$parks$park_id %in% near, ]
+    ent <- g$entrances[g$entrances$park_id %in% near, ]
+    p |>
       set_filter("selected-line", list("==", list("get", "suburb_id"), id)) |>
       set_paint_property("suburbs", "fill-opacity",
-                         list("case", list("==", list("get", "suburb_id"), id), 0.45, 0.2))
-    if (nrow(r)) {
-      best <- r[which.min(r$walk_m), ]
-      mid <- st_line_sample(st_transform(st_geometry(best), 7855), sample = 0.5)
-      best_pt <- st_sf(label = sprintf("Shortest: %s", fmt_walk(best$walk_m, best$walk_s)),
-                       geometry = st_transform(st_cast(mid, "POINT"), 4326)[1])
-      p <- p |>
-        # outline the green spaces the walks end at, and their entrances
-        add_line_layer(id = "route-parks", source = pk, line_color = "#14532d", line_width = 2.2) |>
-        add_line_layer(id = "route-conn", source = cn, line_color = "#1b3a1f", line_width = 1.5,
-                       line_dasharray = c(2, 2)) |>
-        add_line_layer(id = "routes", source = r, line_color = "#1b3a1f", line_width = 3,
-                       line_opacity = 0.9, line_cap = "round", line_join = "round", tooltip = "tip",
-                       hover_options = list(line_width = 6)) |>
-        add_line_layer(id = "best-route", source = best, line_color = "#0b2410", line_width = 6,
-                       line_cap = "round", line_join = "round", tooltip = "tip") |>
-        add_circle_layer(id = "entrances", source = ent, circle_radius = 3.5,
-                         circle_color = match_expr("type", values = names(ENTRANCE_COLS),
-                                                   stops = unname(ENTRANCE_COLS)),
-                         circle_stroke_color = "#ffffff", circle_stroke_width = 1, tooltip = "tip") |>
-        add_symbol_layer(id = "best-label", source = best_pt, text_field = get_column("label"),
-                         text_font = list("Open Sans Bold"), text_size = 13, text_anchor = "bottom",
-                         text_offset = c(0, -0.9), text_allow_overlap = TRUE, text_max_width = 30,
-                         text_color = "#0b2410", text_halo_color = "#ffffff", text_halo_width = 2)
-    }
-    p |>
-      add_circle_layer(id = "homes", source = h, circle_radius = 6,
-                       circle_color = match_expr("rules_met", values = 0:3, stops = RULE_COLS),
-                       circle_stroke_color = "#ffffff", circle_stroke_width = 2, tooltip = "tip",
-                       hover_options = list(circle_radius = 9)) |>
+                         list("case", list("==", list("get", "suburb_id"), id), 0.45, 0.2)) |>
+      add_line_layer(id = "route-parks", source = pk, line_color = "#14532d", line_width = 2.2) |>
+      add_circle_layer(id = "entrances", source = ent, circle_radius = 3,
+                       circle_color = match_expr("type", values = names(ENTRANCE_COLS),
+                                                 stops = unname(ENTRANCE_COLS)),
+                       circle_stroke_color = "#ffffff", circle_stroke_width = 1, tooltip = "tip",
+                       min_zoom = 14) |>
+      add_circle_layer(id = "homes", source = h,
+                       circle_radius = interpolate(property = "zoom", values = c(11, 14, 17), stops = c(1.5, 3.5, 8)),
+                       circle_color = home_color(isolate(input$metric) %||% "pct_all"),
+                       circle_stroke_color = "#ffffff",
+                       circle_stroke_width = interpolate(property = "zoom", values = c(11, 15), stops = c(0, 1.5)),
+                       tooltip = "tip", hover_options = list(circle_radius = 9)) |>
       fit_bounds(unname(st_bbox(sub)), animate = TRUE)
   })
 
-  # One home: every green space it was routed to, their entrances, the search radius, and
-  # the walks to its 3 closest parks
-  observeEvent(home_sel(), ignoreNULL = FALSE, {
+  # One home: either the 300 m walks to its closest green spaces, or the trees and canopy
+  # behind its "3" and "30" measures. The view is switched from the panel.
+  observeEvent(list(home_sel(), home_view()), ignoreNULL = FALSE, {
     p <- maplibre_proxy("map")
     for (id in HOME_LAYERS) p <- clear_layer(p, id)
-    hid <- home_sel()
-    show <- if (is.null(hid)) 1 else 0.25
-    for (id in c("routes", "route-conn", "best-route", "best-label")) {
-      paint <- if (id == "best-label") "text-opacity" else "line-opacity"
-      p <- tryCatch(set_paint_property(p, id, paint, show), error = function(e) p)
-    }
-    if (is.null(hid)) return()
-    h <- homes[homes$home_id == hid, ]
-    ch <- choices[choices$home_id == hid, ]
-    rr <- routes[routes$home_id == hid, ]
-    cn <- connectors[connectors$home_id == hid, ]
-    ent <- entrances[entrances$park_id %in% ch$park_id, ]
-    pk <- parks[parks$park_id %in% ch$park_id, ]
-    if (isTRUE(h$search_radius_m > 0)) {
-      ring <- st_transform(st_buffer(st_transform(st_geometry(h), 7855), h$search_radius_m), 4326)
-      p <- add_line_layer(p, id = "home-radius", source = st_sf(geometry = ring), line_color = "#1f4a80",
-                          line_width = 1.5, line_dasharray = c(3, 2))
-    }
-    p |>
-      add_line_layer(id = "home-parks", source = pk, line_color = "#14532d", line_width = 1.5) |>
-      add_circle_layer(id = "home-ent", source = ent, circle_radius = 4,
-                       circle_color = match_expr("type", values = names(ENTRANCE_COLS), stops = unname(ENTRANCE_COLS)),
-                       circle_stroke_color = "#ffffff", circle_stroke_width = 1, tooltip = "tip") |>
-      add_line_layer(id = "home-alt", source = rr[rr$rank > 1, ], line_color = "#64748b", line_width = 3.5,
-                     line_opacity = 0.9, line_cap = "round", line_join = "round", tooltip = "tip") |>
-      add_line_layer(id = "home-conn", source = cn, line_color = "#111111", line_width = 1.5,
-                     line_dasharray = c(2, 2)) |>
-      add_line_layer(id = "home-best", source = rr[rr$rank == 1, ], line_color = "#0b2410", line_width = 6,
-                     line_cap = "round", line_join = "round", tooltip = "tip") |>
-      add_circle_layer(id = "home-pin", source = h, circle_radius = 9, circle_color = "#111111",
+    p <- tryCatch(set_paint_property(p, "homes", "circle-opacity",
+                                     if (is.null(home_sel())) 1 else if (identical(home_view(), "trees")) 0.15 else 0.35),
+                  error = function(e) p)
+    info <- home_info()
+    if (is.null(info)) return()
+    h <- info$home
+    pin <- st_as_sf(h[, c("point_id", "lon", "lat")], coords = c("lon", "lat"), crs = 4326)
+
+    if (identical(home_view(), "trees")) {
+      d <- home_detail()
+      if (is.null(d)) {
+        add_circle_layer(p, id = "home-pin", source = pin, circle_radius = 9, circle_color = "#111111",
+                         circle_stroke_color = "#ffffff", circle_stroke_width = 3)
+        return()
+      }
+      # the rule count is authoritative; never number more trees than it reports
+      if (!is.null(d$trees) && !is.na(h$trees_30m)) {
+        cap <- min(3, h$trees_30m)
+        d$trees$label[!is.na(d$trees$n) & d$trees$n > cap] <- ""
+      }
+      p <- p |>
+        add_fill_layer(id = "home-nbhd", source = d$nbhd, fill_color = "#f59e0b", fill_opacity = 0.06,
+                       fill_outline_color = "#b45309") |>
+        add_fill_layer(id = "home-view", source = d$view, fill_color = "#2563eb", fill_opacity = 0.08,
+                       fill_outline_color = "#1d4ed8")
+      if (!is.null(d$canopy))
+        p <- add_fill_layer(p, id = "home-canopy", source = d$canopy, fill_color = "#86efac",
+                            fill_opacity = 0.5, fill_outline_color = "#16a34a")
+      if (!is.null(d$crowns))
+        p <- add_fill_layer(p, id = "home-crown", source = d$crowns,
+                            fill_color = match_expr("counted", values = c("yes", "no"),
+                                                    stops = c("#15803d", "#94a3b8")),
+                            fill_opacity = 0.8, fill_outline_color = "#ffffff")
+      if (!is.null(d$trees)) {
+        p <- add_circle_layer(p, id = "home-tree", source = d$trees, circle_radius = 4,
+                              circle_color = match_expr("counted", values = c("yes", "no"),
+                                                        stops = c("#15803d", "#94a3b8")),
+                              circle_stroke_color = "#ffffff", circle_stroke_width = 1, tooltip = "tip")
+        lab <- d$trees[d$trees$label != "", ]
+        if (nrow(lab))
+          p <- add_symbol_layer(p, id = "home-tree-label", source = lab, text_field = "label",
+                                text_size = 13, text_color = "#ffffff", text_halo_color = "#14532d",
+                                text_halo_width = 2, text_allow_overlap = TRUE)
+      }
+      p <- add_circle_layer(p, id = "home-pin", source = pin, circle_radius = 9, circle_color = "#111111",
+                            circle_stroke_color = "#ffffff", circle_stroke_width = 3)
+      fit_bounds(p, unname(st_bbox(d$nbhd)), animate = TRUE, padding = 40)
+    } else {
+      hw <- info$walk
+      if (!is.null(hw) && nrow(hw$choices)) {
+        rr <- hw$routes
+        g <- rg()
+        ent <- g$entrances[g$entrances$park_id %in% hw$choices$park_id, ]
+        pk <- g$parks[g$parks$park_id %in% hw$choices$park_id, ]
+        p <- p |>
+          add_line_layer(id = "home-parks", source = pk, line_color = "#14532d", line_width = 1.5) |>
+          add_circle_layer(id = "home-ent", source = ent, circle_radius = 4,
+                           circle_color = match_expr("type", values = names(ENTRANCE_COLS), stops = unname(ENTRANCE_COLS)),
+                           circle_stroke_color = "#ffffff", circle_stroke_width = 1, tooltip = "tip") |>
+          add_line_layer(id = "home-alt", source = rr[rr$rank > 1, ], line_color = "#64748b", line_width = 3.5,
+                         line_opacity = 0.9, line_cap = "round", line_join = "round", tooltip = "tip") |>
+          add_line_layer(id = "home-conn", source = hw$connectors, line_color = "#111111", line_width = 1.5,
+                         line_dasharray = c(2, 2)) |>
+          add_line_layer(id = "home-best", source = rr[rr$rank == 1, ], line_color = "#0b2410", line_width = 6,
+                         line_cap = "round", line_join = "round", tooltip = "tip")
+        bb <- st_bbox(c(st_geometry(rr), st_geometry(pin)))
+        p <- fit_bounds(p, unname(bb), animate = TRUE, padding = 60)
+      }
+      add_circle_layer(p, id = "home-pin", source = pin, circle_radius = 9, circle_color = "#111111",
                        circle_stroke_color = "#ffffff", circle_stroke_width = 3)
+    }
   })
 
   observeEvent(selected(), {
-    nm <- suburbs$suburb_name[suburbs$suburb_id == selected()]
+    s <- rg()$suburbs
+    nm <- s$suburb_name[s$suburb_id == selected()]
     if (!identical(input$search, nm)) updateSelectizeInput(session, "search", selected = nm)
   })
 
   output$panel <- renderUI({
     k <- input$metric
     id <- selected()
-    if (is.null(id)) return(rankings_ui(k))
-    if (!is.null(home_sel())) return(home_ui(homes[homes$home_id == home_sel(), ],
-                                             choices[choices$home_id == home_sel(), ]))
-    suburb_ui(suburbs[suburbs$suburb_id == id, ], k)
+    g <- rg()
+    if (is.null(id)) return(rankings_ui(g, k))
+    if (!is.null(home_sel())) return(home_ui(g, home_info(), home_view(),
+                                             if (identical(home_view(), "trees")) home_detail() else NULL))
+    suburb_ui(g, g$suburbs[g$suburbs$suburb_id == id, ], k)
   })
 }
 
@@ -401,8 +633,8 @@ rank_item <- function(row, k) {
   )
 }
 
-rankings_ui <- function(k) {
-  d <- st_drop_geometry(suburbs)
+rankings_ui <- function(g, k) {
+  d <- st_drop_geometry(g$suburbs)
   d <- d[!is.na(d[[paste0("rank_", k)]]), ]
   d <- d[order(d[[paste0("rank_", k)]], d$suburb_name), ]
   top <- head(d, 10)
@@ -416,31 +648,36 @@ rankings_ui <- function(k) {
       tags$b("The 3-30-300 rule"), " (Konijnendijk 2023): every home should see at least ",
       tags$b("3 trees"), ", every neighbourhood should have at least ", tags$b("30% tree canopy"),
       ", and every home should be within ", tags$b("300 m"), " of a public green space (1 ha+, per WHO)."),
-    how_ui(),
-    p(class = "muted",
-      "Data: Meta canopy height map via wedge-api; OpenStreetMap parks, paths and gates; GraphHopper routing (ghroute); Vicmap localities.")
+    how_ui(g),
+    p(class = "muted", "Data: ",
+      if (g$id == "brisbane") "Property address Queensland and Queensland locality boundaries (Queensland Government, CC BY 4.0)"
+      else "Vicmap Address and Vicmap localities (Victorian Government, CC BY 4.0)",
+      "; ABS 2021 mesh blocks and Census dwelling counts; Meta canopy height map v2 via wedge-api; OpenStreetMap parks, paths and gates, walked with igraph.")
   )
 }
 
 # The choices behind the numbers, from data/settings.rds (what the data was built with)
-how_ui <- function() {
-  st <- settings
+how_ui <- function(g) {
+  st <- g$settings
+  homes <- g$homes
   row <- function(k, v) tags$tr(tags$td(k), tags$td(v))
-  smp <- st$sampling
+  big <- function(x) format(x, big.mark = ",")
+  hs <- st$home_steps
   gs <- st$green_space
   rt <- st$routing
   tr <- st$trees
   ck <- st$checks
+  gh <- ck$graphhopper
   et <- st$entrance_types
-  n_et <- function(t) if (t %in% names(et)) format(et[[t]], big.mark = ",") else "0"
+  n_et <- function(t) if (t %in% names(et)) big(et[[t]]) else "0"
   tags$details(class = "how",
     tags$summary("How it was measured: the choices made"),
-    tags$h4("Sample homes"),
+    tags$h4("Homes: every address"),
     tags$table(
-      row("Homes per km² of suburb", smp$HOMES_PER_KM2),
-      row("Per suburb, at least / at most", sprintf("%g / %g", smp$MIN_HOMES, smp$MAX_HOMES)),
-      row("Sample homes", format(st$n_homes, big.mark = ",")),
-      row(sprintf("Suburbs within %g km of the CBD", smp$MAX_CBD_KM), st$n_suburbs)),
+      lapply(seq_len(nrow(hs)), function(i) row(hs$step[i], big(hs$kept[i]))),
+      row("Homes at the same point (units) share their measures; points", big(st$n_points)),
+      row("Dwellings counted by the 2021 Census in these suburbs", big(st$census_dwellings)),
+      row(sprintf("Suburbs within %g km of the CBD", st$homes$MAX_CBD_KM), st$n_suburbs)),
     tags$h4("300 m: where a walk ends"),
     tags$table(
       row("Green space counts from", sprintf("%g ha", gs$GREEN_SPACE_M2 / 1e4)),
@@ -450,29 +687,31 @@ how_ui <- function() {
           else "Street frontage points (parks with no gate or path)", n_et("street")),
       row("Edge points (no path reaches the park)", n_et("edge")),
       row("Entrances closer than this are merged", paste(gs$ENTRANCE_MERGE_M, "m"))),
-    tags$h4("300 m: choosing the closest"),
+    tags$h4("300 m: finding the closest"),
     tags$table(
-      row("Search radius, widened if needed", paste(fmt_m(rt$SEARCH_RADII_M), collapse = " → ")),
-      row("Home → entrance walks routed", format(ck$pairs_routed, big.mark = ",")),
-      row("Entrances routed per home (median)", ck$median_entrances_per_home),
-      row("Green spaces routed per home (median)", ck$median_parks_per_home),
-      row("Homes where routing picked a different park than the straight line", fmt_pct(100 * ck$routing_changed_park)),
-      row("Homes where the shortest walk is proven", sprintf("%.1f%%", 100 * ck$exact)),
-      row(sprintf("Walks ending within %g m of their entrance", rt$SNAP_WARN_M),
-          sprintf("%.1f%%", 100 * (1 - ck$end_gap_over_warn / ck$routed)))),
+      row("Walking network (OSM paths and streets)", sprintf("%s km", big(round(ck$network[["km"]])))),
+      row("Homes with a walk", big(sum(homes$n_homes[!is.na(homes$walk_m)]))),
+      row("Homes inside a 1 ha+ green space (0 m)", big(sum(homes$n_homes[homes$inside_park]))),
+      row("Homes where the closest park by walk is not the closest by straight line", fmt_pct(100 * ck$routing_changed_park)),
+      row(sprintf("Homes more than %g m from the path network", rt$SNAP_WARN_M),
+          big(sum(homes$n_homes[homes$home_snap_m > rt$SNAP_WARN_M], na.rm = TRUE))),
+      if (!is.null(gh)) row(sprintf("Check against GraphHopper (%s homes): within 10 m", big(gh$homes)),
+                            sprintf("%.1f%%", 100 * gh$within_10m)),
+      if (!is.null(gh)) row("… same 300 m result", sprintf("%.1f%%", 100 * gh$same_300_result))),
     tags$h4("3 trees and 30% canopy"),
     tags$table(
+      row("Canopy height map", "Meta v2 (about 1 m)"),
+      row("Trees found (crown 25 m² or more)", big(st$n_trees[["counted"]])),
       row("Tree canopy is at least", paste(tr$CANOPY_M, "m tall")),
       row("A tree counts with a crown of at least", paste(tr$MIN_CROWN_M2, "m²")),
       row("Trees counted within", paste(tr$VIEW_M, "m of the home")),
       row("Neighbourhood canopy within", paste(tr$NEIGHBOURHOOD_M, "m"))),
-    p("Every home is routed on foot to every entrance of every 1 ha+ green space within the search radius, and the shortest walk is the one that counts. ",
-      "A walk is never shorter than the straight line, so no entrance outside the radius could be closer. ",
-      "Click a home on the map to see the green spaces it was routed to.")
+    p("One search over the walking network, started from every entrance of every 1 ha+ green space at once, gives every home its shortest walk to any entrance. ",
+      "Nothing is chosen by straight-line distance first. Click a home on the map to see the green spaces it can walk to.")
   )
 }
 
-suburb_ui <- function(s, k) {
+suburb_ui <- function(g, s, k) {
   rule <- function(ok, label, value, detail) {
     div(class = "rule",
         span(class = paste("tick", if (isTRUE(ok)) "ok" else "no"), tick(ok)),
@@ -483,7 +722,7 @@ suburb_ui <- function(s, k) {
     actionLink("back", "← All suburbs", class = "back"),
     div(class = "suburb-name", s$suburb_name),
     div(class = "headline", tags$b(fmt_pct(s$pct_all)), "of homes meet all three rules",
-        div(class = "muted", sprintf("#%d of %d for %s", s[[paste0("rank_", k)]], N,
+        div(class = "muted", sprintf("#%d of %d for %s", s[[paste0("rank_", k)]], g$N,
                                      tolower(METRICS[[k]]$legend)))),
     rule(s$suburb_3, "3 trees", fmt_pct(s$pct_3),
          sprintf("of homes have 3+ trees within 30 m (typical home: %s)", s$median_trees)),
@@ -494,49 +733,118 @@ suburb_ui <- function(s, k) {
     div(class = "park",
         div(class = "k", "Closest 1 ha+ green space"),
         div(class = "name", s$nearest_park),
-        div(class = "d", if (isTRUE(s$nearest_park_walk_m == 0)) "A sample home is inside it"
-                         else paste(fmt_m(s$nearest_park_walk_m), "walk from the nearest sample home"))),
+        div(class = "d", if (isTRUE(s$nearest_park_walk_m == 0)) "A home is inside it"
+                         else paste(fmt_m(s$nearest_park_walk_m), "walk from the nearest home"))),
     p(class = "muted note",
-      sprintf("A tick means the suburb meets the rule as a whole: the typical home sees 3+ trees, the suburb has 30%%+ canopy, the typical home is within 300 m. Based on %d sample homes. ",
-              s$n_homes),
+      sprintf("A tick means the suburb meets the rule as a whole: the typical home sees 3+ trees, the suburb has 30%%+ canopy, the typical home is within 300 m. Based on all %s home addresses (the 2021 Census counted %s dwellings). ",
+              format(s$n_homes, big.mark = ","), format(s$census_dwellings, big.mark = ",")),
       tags$b("Click a home"), " to see which green spaces and entrances were compared to find its closest.")
   )
 }
 
-# One home: its three rules, and the choices behind its walk
-home_ui <- function(h, ch) {
-  ch <- ch[order(ch$rank), ]
-  straight_first <- if (nrow(ch)) ch$park_id[which.min(ch$straight_m)] else NA
-  rule <- function(ok, label, value) {
+# One home: its three rules, then either the walk that earns the 300 or the trees and
+# canopy behind the 3 and 30. Both branches share the header and the rule rows.
+home_head <- function(h) {
+  div(class = "headline", tags$b(sprintf("%d of 3", h$rules_met)), "rules met",
+      if (h$n_homes > 1) div(class = "muted", sprintf("%d homes at this address share these results", h$n_homes)))
+}
+
+home_rules <- function(h) {
+  rule <- function(ok, label, value, detail) {
     div(class = "rule", span(class = paste("tick", if (isTRUE(ok)) "ok" else "no"), tick(ok)),
-        span(class = "k", label), span(class = "v", value))
+        span(class = "k", label), span(class = "v", value), div(class = "d", detail))
   }
+  tagList(
+    rule(h$meets_3, "3 trees", ifelse(is.na(h$trees_30m), "?", sprintf("%d within 30 m", h$trees_30m)),
+         sprintf("tree tops within %g m whose crown is at least %g m²", VIEW_M, MIN_CROWN_M2)),
+    rule(h$meets_30, "30% canopy", ifelse(is.na(h$canopy_nbhd), "?", paste(fmt_pct(h$canopy_nbhd), "within 150 m")),
+         sprintf("canopy share of the %g m circle around the home", NEIGHBOURHOOD_M)),
+    rule(h$meets_300, "300 m to a park", ifelse(is.na(h$walk_m), "?", fmt_m(h$walk_m)),
+         "walk to the entrance of a 1 ha+ green space")
+  )
+}
+
+home_tree_body <- function(h, d) {
+  if (is.null(d)) {
+    return(tagList(
+      div(class = "warnbox",
+          "Tree detail is not available for this home. The app needs either the canopy cache (cache/canopy/mosaic.vrt) or WEDGE_API_URL set, plus the terra, httr2 and spatstat.geom packages."),
+      p(class = "muted", "The 3 and 30 values above still come from the full build.")
+    ))
+  }
+  tr <- if (is.null(d$trees)) NULL else st_drop_geometry(d$trees)
+  tree_table <- if (is.null(tr) || !nrow(tr)) {
+    p(class = "muted", sprintf("No tree tops within %g m of this home.", VIEW_M))
+  } else {
+    tags$table(class = "choices trees",
+      tags$thead(tags$tr(tags$th("#"), tags$th("Distance"), tags$th("Height"),
+                         tags$th("Crown area"), tags$th("Counts"))),
+      tags$tbody(lapply(seq_len(nrow(tr)), function(i) {
+        t <- tr[i, ]
+        tags$tr(class = if (isTRUE(t$counts) && !is.na(t$n) && t$n <= 3) "win" else "",
+          tags$td(if (is.na(t$n)) "–" else t$n),
+          tags$td(class = "n", sprintf("%.1f m", t$dist_m)),
+          tags$td(class = "n", sprintf("%.1f m", t$height)),
+          tags$td(class = "n", sprintf("%.0f m²", t$crown_m2)),
+          tags$td(tick(isTRUE(t$counts)))
+        )
+      })))
+  }
+  tagList(
+    div(class = "section-label", "The trees behind the 3"),
+    p(class = "explain",
+      sprintf("Tree tops are local maxima in the canopy-height raster, at least %g m tall; each top owns the connected canopy around it. A top counts only if its crown is at least %g m² and the top is within %g m of the home. The dark green crowns are counted; the first three are numbered on the map. Grey is a crown that is not counted: under %g m², or above the full build's rule count.",
+              CANOPY_M, MIN_CROWN_M2, VIEW_M, MIN_CROWN_M2)),
+    tree_table,
+    p(class = "muted",
+      sprintf("%d counted; %d top%s within %g m are excluded because the crown is under %g m².",
+              d$n_counted, d$n_small, if (d$n_small == 1) "" else "s", VIEW_M, MIN_CROWN_M2)),
+    if (!is.null(d$n_extra) && d$n_extra > 0)
+      p(class = "muted",
+        sprintf("%d more tree%s with a %g m²+ crown %s detected in this window; the full build counts %d, so %s shown grey.",
+                d$n_extra, if (d$n_extra == 1) "" else "s", MIN_CROWN_M2,
+                if (d$n_extra == 1) "was" else "were", h$trees_30m,
+                if (d$n_extra == 1) "it is" else "they are")),
+    div(class = "section-label", "The 30% canopy: the amber 150 m circle"),
+    p(class = "explain",
+      sprintf("The 30%% rule is not a count of trees. It is the share of the amber %g m circle covered by canopy at least %g m tall. For this home, %s of the circle is canopy. The blue circle is only the %g m tree-search area; it is not the canopy area.",
+              NEIGHBOURHOOD_M, CANOPY_M, fmt_pct(h$canopy_nbhd), VIEW_M)),
+    p(class = "muted", sprintf("Canopy heights read from %s.",
+                                if (identical(d$source, "mosaic")) "the local canopy cache" else "a wedge-api tile")),
+    if (!is.na(h$canopy_nbhd) && isTRUE(abs(d$canopy_pct - h$canopy_nbhd) >= 0.5))
+      p(class = "muted", sprintf("This 300 m window measures %.1f%% canopy; the full-tile build reports %.1f%%. The rule uses the full-tile value.",
+                                  d$canopy_pct, h$canopy_nbhd)),
+    if (!is.na(h$trees_30m) && !is.null(d$n_counted) && d$n_counted != h$trees_30m)
+      p(class = "muted", sprintf("This 300 m window detects %d counted trees; the full-tile build reports %d. The rule uses the full-tile count.",
+                                  d$n_counted, h$trees_30m))
+  )
+}
+
+home_walk_body <- function(g, info) {
+  h <- info$home
+  hw <- info$walk
+  ch <- if (is.null(hw)) data.frame() else hw$choices
+  straight_first <- if (nrow(ch)) ch$park_id[which.min(ch$straight_m)] else NA
   explain <- if (isTRUE(h$inside_park)) {
-    p(class = "explain", "This home is inside ", tags$b(h$park_name), ", a green space of 1 ha or more, so its walk counts as 0 m and nothing was routed.")
+    p(class = "explain", "This home is inside ", tags$b(h$park_name), ", a green space of 1 ha or more, so its walk counts as 0 m.")
   } else if (is.na(h$walk_m)) {
-    p(class = "explain", "No walk could be routed from this home.")
+    p(class = "explain", "No walk could be found from this home.")
   } else {
     tagList(
       p(class = "explain",
-        sprintf("Walked on the path network to all %d entrances of %d green spaces of 1 ha or more within %s (straight line). ",
-                h$n_entrances_routed, h$n_parks_routed, fmt_m(h$search_radius_m)),
+        sprintf("Walked on the path network to all %d entrances of %d green spaces of 1 ha or more within reach. ",
+                hw$n_entrances, hw$n_parks),
         HTML(sprintf("The shortest walk wins: <b>%s</b> to <b>%s</b>, ending at %s.",
-                     fmt_m(h$walk_m), htmltools::htmlEscape(h$park_name), ENTRANCE_PHRASE[[h$entrance_type]])),
-        if (isTRUE(h$exact)) " Walks are never shorter than the straight line, so no entrance outside the circle could be closer."),
-      if (!isTRUE(h$exact)) div(class = "warnbox", "No walk was short enough to rule out entrances beyond the largest search radius; this is the shortest one found."),
-      if (isTRUE(h$end_gap_m > settings$routing$SNAP_WARN_M))
-        div(class = "warnbox", sprintf("The walk ends %s from the entrance where it joins the path network.", fmt_m(h$end_gap_m))),
+                     fmt_m(h$walk_m), htmltools::htmlEscape(h$park_name), ENTRANCE_PHRASE[[h$entrance_type]]))),
+      if (isTRUE(h$entrance_snap_m > g$settings$routing$SNAP_WARN_M))
+        div(class = "warnbox", sprintf("This entrance is %s from the nearest path; that last stretch is included in the walk.",
+                                       fmt_m(h$entrance_snap_m))),
       p(class = "muted", sprintf("Walks start where the home joins the path network, %s away (dashed; not counted).",
                                  fmt_m(h$home_snap_m)))
     )
   }
   tagList(
-    actionLink("back_home", "← Back to suburb", class = "back"),
-    div(class = "suburb-name", sprintf("Sample home %d", h$pt)),
-    div(class = "headline", tags$b(sprintf("%d of 3", h$rules_met)), "rules met"),
-    rule(h$meets_3, "3 trees", ifelse(is.na(h$trees_30m), "?", sprintf("%d within 30 m", h$trees_30m))),
-    rule(h$meets_30, "30% canopy", ifelse(is.na(h$canopy_nbhd), "?", paste(fmt_pct(h$canopy_nbhd), "within 150 m"))),
-    rule(h$meets_300, "300 m to a park", ifelse(is.na(h$walk_m), "?", fmt_m(h$walk_m))),
+    actionLink("show_trees", "Show trees & canopy →", class = "back"),
     div(class = "section-label", "How the closest green space was chosen"),
     explain,
     if (nrow(ch)) tags$table(class = "choices",
@@ -548,13 +856,31 @@ home_ui <- function(h, ch) {
           tags$td(c$rank),
           tags$td(c$park_name,
                   if (identical(c$park_id, straight_first) && c$rank != 1) span(class = "tag", "nearest by straight line"),
-                  div(class = "muted", ENTRANCE_SHORT[[c$entrance_type]])),
+                  div(class = "muted", ENTRANCE_SHORT[[c$type]])),
           tags$td(class = "n", fmt_m(c$walk_m)),
           tags$td(class = "n", fmt_m(c$straight_m)),
           tags$td(class = "n", c$n_park_entrances_routed))
       }))),
-    if (nrow(ch)) p(class = "muted", sprintf("Each row is the best entrance of one green space (the %d closest by walk are listed). The map shows the walks to the 3 closest; the dotted circle is the search radius.",
-                                             nrow(ch)))
+    if (nrow(ch)) p(class = "muted", sprintf("Each row is the best entrance of one green space (the %d closest by walk are listed). The map shows the walks to the %d closest.",
+                                             nrow(ch), min(APP_ROUTES, nrow(ch))))
+  )
+}
+
+home_ui <- function(g, info, view = "walk", detail = NULL) {
+  h <- info$home
+  tagList(
+    actionLink("back_home", "← Back to suburb", class = "back"),
+    div(class = "suburb-name", h$label),
+    home_head(h),
+    home_rules(h),
+    if (identical(view, "trees")) {
+      tagList(
+        actionLink("show_walk", "← Back to 300 m walk", class = "back"),
+        home_tree_body(h, detail)
+      )
+    } else {
+      home_walk_body(g, info)
+    }
   )
 }
 

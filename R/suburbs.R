@@ -1,5 +1,5 @@
-# Suburb boundaries: Vicmap locality polygons (Victorian Government, CC BY 4.0),
-# as downloaded by election-map/scripts/fetch-geo.mjs.
+# Suburb boundaries: Vicmap locality polygons (Victorian Government, CC BY 4.0), as
+# downloaded by election-map/scripts/fetch-geo.mjs, or Queensland locality boundaries.
 
 # Port of titleCase() in election-map/scripts/build-geo.mjs
 title_case <- function(s) {
@@ -8,43 +8,63 @@ title_case <- function(s) {
   gsub("\\bMc([a-z])", "Mc\\U\\1", s, perl = TRUE)
 }
 
-read_suburbs <- function(path, max_km = MAX_CBD_KM) {
+# Locality polygons of the region, as sf with suburb_id and suburb_name.
+read_localities <- function() {
+  switch(RG$localities, vicmap = vicmap_localities(), qld = qld_localities())
+}
+
+vicmap_localities <- function(path = "data-raw/localities.geojson") {
+  if (!file.exists(path)) {
+    file.copy("~/Documents/Web_projects/election-map/data/raw/localities.geojson", path)
+  }
   loc <- sf::st_read(path, quiet = TRUE) |> sf::st_make_valid()
   nm <- ifelse(is.na(loc$gazetted_locality_name) | loc$gazetted_locality_name == "",
                loc$locality_name, loc$gazetted_locality_name)
-  sub <- sf::st_sf(
-    suburb_id = as.character(loc$pfi),
-    suburb_name = title_case(nm),
-    geometry = sf::st_geometry(loc)
-  ) |> sf::st_transform(METRIC_CRS)
+  sf::st_sf(suburb_id = as.character(loc$pfi), suburb_name = title_case(nm),
+            geometry = sf::st_geometry(loc))
+}
 
+# Queensland locality boundaries (Queensland Government, CC BY 4.0) near the CBD, from the
+# Locality Boundaries layer of the QSCF land parcel property framework service. Cached in
+# cache/<region>/localities.rds.
+QLD_LOCALITY_URL <- paste0("https://spatial-gis.information.qld.gov.au/arcgis/rest/services/",
+                           "PlanningCadastre/QSCF_LandParcelPropertyFramework/FeatureServer/410/query")
+qld_localities <- function(path = cache_path("localities.rds"), reach_km = MAX_CBD_KM + 15) {
+  if (file.exists(path)) return(readRDS(path))
+  d <- reach_km / 111
+  bb <- c(CBD_LONLAT[1] - d / cos(CBD_LONLAT[2] * pi / 180), CBD_LONLAT[2] - d,
+          CBD_LONLAT[1] + d / cos(CBD_LONLAT[2] * pi / 180), CBD_LONLAT[2] + d)
+  out <- list(); last <- 0
+  repeat {
+    resp <- httr2::request(QLD_LOCALITY_URL) |>
+      httr2::req_url_query(where = sprintf("objectid > %.0f", last),
+                           geometry = paste(sprintf("%.6f", bb), collapse = ","),
+                           geometryType = "esriGeometryEnvelope", inSR = 4326,
+                           spatialRel = "esriSpatialRelIntersects", outFields = "objectid,locality,loc_code,lga",
+                           outSR = 4326, orderByFields = "objectid", resultRecordCount = 500, f = "geojson") |>
+      httr2::req_retry(max_tries = 5, backoff = function(i) 3 * i) |>
+      httr2::req_timeout(300) |>
+      httr2::req_perform()
+    page <- sf::st_read(httr2::resp_body_string(resp), quiet = TRUE)
+    if (!nrow(page)) break
+    out[[length(out) + 1]] <- page
+    last <- max(page$objectid)
+    if (nrow(page) < 500) break
+  }
+  loc <- do.call(rbind, out) |> sf::st_make_valid()
+  loc <- sf::st_sf(suburb_id = paste0("qld", loc$loc_code), suburb_name = loc$locality,
+                   geometry = sf::st_geometry(loc))
+  saveRDS(loc, path)
+  loc
+}
+
+# Localities whose centre is within `max_km` of the CBD, in METRIC_CRS.
+read_suburbs <- function(loc = read_localities(), max_km = MAX_CBD_KM) {
+  sub <- sf::st_transform(loc, METRIC_CRS)
   cbd <- sf::st_sfc(sf::st_point(CBD_LONLAT), crs = 4326) |> sf::st_transform(METRIC_CRS)
   pos <- suppressWarnings(sf::st_point_on_surface(sf::st_geometry(sub)))
   sub$cbd_km <- as.numeric(sf::st_distance(pos, cbd)) / 1000
   sub <- sub[sub$cbd_km <= max_km, ]
   sub$area_km2 <- as.numeric(sf::st_area(sub)) / 1e6
   sub[order(sub$suburb_name), ]
-}
-
-# Evenly spread sample points ("homes") inside each suburb: per_km2 x area, clamped to
-# [min_n, max_n]. These are the sampling controls in R/config.R. Points come from a regular
-# grid with a random offset (seeded), so the same settings always give the same points.
-sample_suburb_points <- function(sub, per_km2 = HOMES_PER_KM2, min_n = MIN_HOMES,
-                                 max_n = MAX_HOMES, seed = SAMPLE_SEED) {
-  set.seed(seed)
-  out <- lapply(seq_len(nrow(sub)), function(i) {
-    target <- min(max(round(sub$area_km2[i] * per_km2), min_n), max_n)
-    g <- sf::st_geometry(sub)[i]
-    pts <- NULL
-    # regular sampling can return fewer points than asked for odd shapes; ask for more until we have enough
-    for (k in 0:6) {
-      pts <- sf::st_sample(g, size = round(target * 1.3^k), type = "regular")
-      if (length(pts) >= target) break
-    }
-    if (length(pts) < min_n) pts <- c(pts, sf::st_sample(g, size = min_n - length(pts)))
-    if (length(pts) > max_n) pts <- pts[seq_len(max_n)]
-    sf::st_sf(suburb_id = sub$suburb_id[i], pt = seq_along(pts),
-              home_id = paste0(sub$suburb_id[i], "-", seq_along(pts)), geometry = pts)
-  })
-  do.call(rbind, out)
 }

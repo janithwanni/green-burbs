@@ -34,9 +34,9 @@ read_osm_parks <- function(pbf) {
 
 # ---- Entrances ----------------------------------------------------------------------
 
-# Walkable OSM ways (WALK_HIGHWAYS) inside `bbox`, without ways closed to people on foot.
-read_walk_lines <- function(pbf, bbox) {
-  hw <- paste0("'", WALK_HIGHWAYS, "'", collapse = ", ")
+# Walkable OSM ways (`highways`, by default WALK_HIGHWAYS) inside `bbox`, without ways closed to people on foot.
+read_walk_lines <- function(pbf, bbox, highways = WALK_HIGHWAYS) {
+  hw <- paste0("'", highways, "'", collapse = ", ")
   q <- sprintf("SELECT osm_id, highway, other_tags FROM lines WHERE highway IN (%s)", hw)
   wkt <- sf::st_as_text(sf::st_as_sfc(sf::st_bbox(sf::st_transform(sf::st_as_sfc(bbox), 4326))))
   l <- sf::st_read(pbf, query = q, wkt_filter = wkt, quiet = TRUE)
