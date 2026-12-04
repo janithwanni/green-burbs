@@ -176,7 +176,7 @@ Each rule's suburb map is coloured in **steps**, not a smooth gradient, and **sp
 | 3 trees | 20, 35, **50**, 65, 80 | 50% of homes | A suburb gets its tick when its typical (median) home has 3 trees, which is the same as half its homes having them. |
 | 30% canopy | 10, 20, **30**, 40, 50 | 30% | The rule's own target. |
 | 300 m park | 20, 35, **50**, 65, 80 | 50% of homes | As for 3 trees: the typical home is within 300 m. |
-| 3-30-300 | 5, 10, 20, 30 | none | No suburb comes near half its homes meeting all three (the best is 56%), so a pass line at 50% would paint the whole map red. One blue scale shows the range instead. |
+| 3-30-300 | 5, 10, 20, 30 | none | Only two suburbs in either city have half their homes meeting all three (Brisbane's Mount Coot-tha, 2 homes, and Ransome, 148 homes; Melbourne's best is Kooyong at 56%). A pass line at 50% would paint nearly the whole map red, so one blue scale shows the range instead. |
 
 - **Colours.** The red and blue arms have three steps each at matching lightness (OKLCH L about 0.42, 0.59 and 0.77), so equally far from the line looks equally strong on either side. The blue steps are the reference sequential ramp, and the red steps are the reference red at the same lightness.
 - **Home dots.** On a single rule's map, a home is blue if it meets that rule and red if not. On the 3-30-300 map it shows how many rules it meets, from dark red (0) to dark blue (3).
@@ -199,6 +199,16 @@ Earlier builds fetched one 300 m tile around each sample home, about 1.4 s each.
 - **3 trees:** treetops with a crown of at least `MIN_CROWN_M2` (25 m²) within `VIEW_M` (30 m) of the home. This follows the Dutch method the paper cites.
 - **30% canopy, per home:** canopy share within `NEIGHBOURHOOD_M` (150 m) of the home. Canopy and valid pixels are first counted on a grid of 8 × 8 pixels (about 7.5 m; `CANOPY_AGG`), and the circle is summed over that grid with each cell weighted by its share inside the circle. At least half the circle must have data (`MIN_VALID_SHARE`).
 - **30% canopy, per suburb:** canopy share across the **whole suburb**: every grid cell whose centre is in the suburb. Earlier builds could only measure the parts of a suburb near its sample homes.
+
+### What the suburb view shows
+
+Selecting a suburb draws every home as a house icon and all of the suburb's trees:
+
+- **Canopy.** Every pixel of the canopy-height raster at least `CANOPY_M` (3 m) tall inside the suburb, drawn as polygons and simplified by about one pixel; specks under 4 m² are dropped. This is the same raster, downloaded from wedge-api, that the 30% canopy figures are measured on.
+- **Trees.** A tree icon at every treetop with a crown of at least `MIN_CROWN_M2` (25 m²): the trees the 3-tree rule counts. They come from the pipeline's per-tile tree cache (`cache/treetops/`), so they are exactly the trees behind the numbers. Without that cache, trees are found in the suburb's raster, which can differ slightly at the suburb's edge. Tree icons appear from zoom 14, where they can be told apart.
+- **Where the canopy comes from.** The suburb's canopy is cropped from the local mosaic. Without it, the app fetches the mosaic tiles covering the suburb from wedge-api (2 to 12 of them; seconds each).
+- **How long it takes.** The first view of a suburb takes 2 to 12 s to build (Point Cook, 39 km², is the slowest), and it is then kept in memory for every session.
+- **Icons, not dots.** Houses and trees have their own icons so they never look alike. Each house colour is a separate icon, drawn by the app at start.
 
 ### What the home tree view shows
 
@@ -231,7 +241,7 @@ Each build runs these checks. The results are printed by the scripts, stored in 
 | A random sample of homes routed with GraphHopper as well | `04_park_walk.R` |
 | Every step was run on the same homes | `05_combine.R` |
 
-### Results for this build (3 December 2026)
+### Melbourne results (3 December 2026)
 
 **Homes** (`01_homes.R`)
 
@@ -295,6 +305,50 @@ Each build runs these checks. The results are printed by the scripts, stored in 
 | % meeting all three | 0.80 | 1.5 pp | 15 pp |
 
 Suburb canopy hardly moves, since it was always measured over the suburb. The per-home shares move more, because 13 points per suburb gave a noisy estimate, and they were evenly spaced, not where people live.
+
+---
+
+### Brisbane results (3 December 2026)
+
+**Homes** (`01_homes.R`)
+
+| Step | Addresses left |
+|---|---|
+| Property address Queensland points in the download cells | 922,799 |
+| in one of the 256 suburbs | 876,525 |
+| current primary address (not an alias) | 825,997 |
+| has a house number and road | 822,596 |
+| unit type can be a dwelling | 822,381 |
+| in a mesh block with dwellings (2021 Census) | 783,754 |
+| in a mainly non-residential mesh block, only units | 775,002 |
+| one point per address | 768,764 |
+| not the base address of a unit development | **755,154 homes** |
+
+- **Points.** The 755,154 homes are at 605,136 distinct points.
+- **Census.** The 2021 Census counted 699,614 dwellings in the same suburbs: 1.08 homes per Census dwelling (median suburb 1.07; 10th to 90th percentile 0.95 to 1.19).
+- **Suburbs with no score.** Nine have no homes left after the filters, so they have no score: Brisbane Airport, Carole Park, Eagle Farm, Enoggera Reservoir, Lake Manchester, Larapinta, New Chum, Port of Brisbane and Priestdale.
+
+**Trees and canopy** (`03_tree_cover.R`)
+
+- **Tiles.** 1,651 zoom-15 tiles, all downloaded; every home point has both tree measures.
+- **Trees.** 8,083,641 treetops, of which 7,494,374 have a crown of 25 m² or more: about 4,150 per km² of mosaic, against 1,830 in Melbourne.
+- **Canopy.** Suburb canopy has a median of 26% (Melbourne 17.5%). Brisbane's subtropical suburbs and bushland reserves are much leafier.
+
+**Walks** (`04_park_walk.R`)
+
+| | |
+|---|---|
+| walking network | 1,363,506 nodes, 1,492,178 segments, 28,521 km |
+| green spaces of 1 ha or more / entrances | 1,910 / 20,591 (gate 1,232, path 14,265, street 2,498, edge 2,596) |
+| time for all 605,136 points | 0.3 minutes |
+| points with a walk | 605,123 |
+| homes inside a 1 ha+ green space | 3,026 points |
+| distance from home to the network | median 23 m, 90th percentile 38 m, 99th percentile 106 m (Queensland address points are lot centroids) |
+| closest park by walk is not the one with the straight-line nearest entrance | 18% of homes |
+| **GraphHopper check** (2,000 random homes): absolute difference | median 0.5 m, 90th percentile 9 m, 99th percentile 63 m; within 10 m for 90.5% |
+| … same 300 m result | 99.8% |
+
+**Results.** 65% of homes meet the 3 rule, 17% the 30 rule (150 m), 37% the 300 rule, and 7% all three. 15 suburbs meet all three as a whole (Melbourne: 9).
 
 ---
 

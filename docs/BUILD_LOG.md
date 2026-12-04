@@ -167,8 +167,50 @@ Both sources are now mapped onto one schema in `ADDRESS_SOURCES` (`R/addresses.R
 - **Homes.** 922,799 addresses were downloaded, leaving 755,154 homes at 605,136 points. The 2021 Census counted 699,614 dwellings in the same suburbs, so there are 1.08 homes per Census dwelling (median suburb 1.07, 10th to 90th percentile 0.95 to 1.19). Melbourne's figure is 1.11.
 - **Green space.** 1,910 green spaces of 1 ha or more, with 20,591 entrances. More of these are edge points (2,596) than in Melbourne, because Brisbane has many bushland reserves with no mapped path to them.
 
-**Canopy tiles rejected.** The first Brisbane canopy download failed on all 444 zoom-14 tiles at once, with HTTP 422. wedge-api caps the request half-width at 1,000 m, and a zoom-14 tile's half-width at Brisbane's latitude is 1,085 ground metres (966 m in Melbourne). The tile zoom is now chosen per latitude (`canopy_zoom_for()`): zoom 15 in Brisbane, 1,651 tiles of about 1.1 km. The app's fallback request near a source-tile border uses the same rule. wedge-api rate-limits requests, so the Brisbane download ran for well over an hour.
+**Canopy tiles rejected.** The first Brisbane canopy download failed on all 444 zoom-14 tiles at once, with HTTP 422. wedge-api caps the request half-width at 1,000 m, and a zoom-14 tile's half-width at Brisbane's latitude is 1,085 ground metres (966 m in Melbourne). The tile zoom is now chosen per latitude (`canopy_zoom_for()`): zoom 15 in Brisbane, 1,651 tiles of about 1.1 km. The app's fallback request near a source-tile border uses the same rule.
+
+**Four parallel requests overloaded wedge-api.** The download stalled at about 430 of 1,651 tiles. Single requests that took 2 s were taking 80 to 90 s, some returned HTTP 500, and httr2 kept waiting on rate-limit responses. With the download stopped, the same request took 2 s again. Tiles are now fetched one at a time (`max_active = 1` by default in `fetch_canopy_tiles()`), which ran at about 40 tiles a minute against roughly 2 a minute in parallel at the end.
+
+**Showing Brisbane before its canopy is complete.** `GB_ALLOW_MISSING_TREES=1` lets step 3 build from the tiles already downloaded. Homes and suburbs without full tree data are left blank, never estimated from part of their area:
+
+- **Homes.** A home gets its tree count only when every tile under its 30 m window, and those tiles' neighbours, is downloaded. It gets its 150 m canopy share only when every tile under that circle is downloaded.
+- **Cached trees.** A tile's trees are found and cached only once all its neighbours are there, since detection reads a 40 m halo from them. A partial run therefore never leaves edge-truncated trees in the cache for the full run to reuse.
+- **Suburbs.** A suburb gets its whole-suburb canopy only when it is fully covered. Its tree percentages are blank if more than 5% of its homes lack the measure.
+- **In the app.** It names the missing tiles at the top of the city panel, and shows those suburbs grey.
+
+Brisbane was first shown this way from 431 tiles, then rebuilt in full once the download finished. The last 1,220 tiles took 46 minutes, the 1,266 remaining tiles' trees 17 minutes, and every home then had both tree measures.
+
+**Final Brisbane build.**
+
+- **Trees.** 8.08 million treetops, about 4,150 per km² against Melbourne's 1,830, consistent with its suburb canopy (median 26% against 17.5%).
+- **Rules met.** 65% of homes meet the 3 rule, 17% the 30 rule, 37% the 300 rule and 7% all three; 15 suburbs meet all three as a whole.
+- **Unscored suburbs.** Nine have no homes left after the filters: the airport, the port, industrial estates and reservoir land.
+
+All figures are in [METHODS.md §6](METHODS.md#brisbane-results-3-december-2026).
 
 **Walks.** All 605,136 points took 20 s. The GraphHopper check on 2,000 random homes agreed on the 300 m result for 99.8%, with a median difference of 0.5 m (within 10 m for 90.5%). Brisbane homes are further from the path network than Melbourne's: median 23 m against 10 m, and 41% of points more than 25 m away. Queensland address points are lot centroids, the lots are often larger, and fewer footpaths are mapped in Brisbane's OSM. That leg is not counted in the walk, as in Melbourne.
 
 **App.** A switch above the search box picks the city; each city's data loads the first time it is chosen and is then shared by every session. Every map, panel and tree view works on the chosen city.
+
+## 9. Trees for the whole suburb, and icons
+
+**Request.** Show trees and houses with their own icons, and draw all of a suburb's tree polygons when the suburb is selected, not only around a clicked home.
+
+**Sizes measured first.** A suburb's canopy is cropped from the mosaic, polygonised (pixels at least 3 m tall, dissolved), and simplified by a pixel:
+
+| Suburb | Area | Canopy polygons | Map data | Counted trees | Map data |
+|---|---|---|---|---|---|
+| Fitzroy | 1.4 km² | 906 | 0.4 MB | 1,990 | 0.3 MB |
+| Eltham | 16.6 km² | 3,939 | 4.5 MB | 67,564 | 8.7 MB |
+| Point Cook | 38.9 km² | 13,151 | 4.0 MB | 16,438 | 2.1 MB |
+| Kenmore Hills (Brisbane) | 4.7 km² | 737 | 0.8 MB | 23,700 | 3.1 MB |
+
+**Decisions:**
+
+- **Canopy, not crowns.** The suburb shows the canopy as polygons. Splitting it into one polygon per crown would multiply the data for the largest suburbs. Each counted tree still gets its own icon, so individual trees stay visible.
+- **Trees by tile.** Treetops are read only from the tree-cache tiles under the suburb (`cache/treetops/`), not from the whole city's file. Brisbane's 8 million treetops took 7 s to read in full and would hold about 260 MB in memory.
+- **Cached per suburb.** Each suburb's layers are built once (2 to 12 s) and kept in memory for every session.
+- **Icons.** House icons (one per colour, swapped by a match expression) and tree icons (counted / not counted) are drawn in R at app start as PNGs at twice their display size. The house icons change with the rule shown.
+- **Home tree view.** It keeps its 30 m and 150 m circles, numbered trees and crown outlines, now with tree icons: it explains a single home's 3 and 30. The canopy itself is already on the map.
+
+**Checked.** Rendered in headless Chrome with software WebGL. At street level, canopy polygons, tree icons and house icons all draw. At suburb zoom, software rendering left some icon tiles undrawn at capture time, but the data for them was complete (2,617 trees across all four tree tiles of Abbotsford). Sessions in both cities still pass, with the tree view counting the same trees as the rule.
